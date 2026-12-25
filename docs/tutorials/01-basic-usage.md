@@ -22,7 +22,7 @@
   ```
 - Install llm-connectivity:
   ```bash
-  pip install llm-connectivity
+  pip install "llm-connectivity @ git+https://github.com/gmelli/llm-connectivity"
   ```
 
 ## Quick Start (5 Lines of Code)

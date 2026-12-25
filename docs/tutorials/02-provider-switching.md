@@ -17,7 +17,7 @@
   export GOOGLE_AI_API_KEY="your-google-key"
   export ANTHROPIC_API_KEY="your-anthropic-key"  # Optional
   ```
-- `llm-connectivity` installed: `pip install llm-connectivity`
+- `llm-connectivity` installed: `pip install "llm-connectivity @ git+https://github.com/gmelli/llm-connectivity"`
 
 ## The Problem
 

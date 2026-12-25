@@ -45,7 +45,7 @@ Latest 2025 models (e.g., GPT-5, Claude 4, Gemini 3.0) may work via model string
 ## Installation
 
 ```bash
-pip install llm-connectivity
+pip install "llm-connectivity @ git+https://github.com/gmelli/llm-connectivity"
 ```
 
 ## Quick Start
