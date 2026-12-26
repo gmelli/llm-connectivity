@@ -5,14 +5,14 @@ with Large Language Model APIs from OpenAI, Anthropic, Google, and more.
 
 Example:
     >>> from llm_connectivity import LLMClient
-    >>> client = LLMClient(model="openai/gpt-4o")
+    >>> client = LLMClient(model="openai/gpt-6-luna")
     >>> response = client.chat(
     ...     messages=[{"role": "user", "content": "Hello!"}]
     ... )
     >>> print(response.content)
 """
 
-__version__ = "0.0.1"
+__version__ = "0.1.0a1"
 __author__ = "Gabor Melli"
 __license__ = "MIT"
 

@@ -2,7 +2,8 @@
 Integration Tests for Real Google AI API
 
 Tests real Google Gemini API calls with cost control.
-Estimated total cost: ~$0.03-0.05
+Estimated total cost: under $0.01 (at most 1000 output tokens per call on
+gemini-3.5-flash-lite)
 """
 
 import pytest
@@ -18,12 +19,12 @@ class TestGoogleRealChat:
     def test_chat_basic(self):
         """
         Test basic chat completion with real Google AI API.
-        Estimated cost: ~$0.01
+        Estimated cost: under $0.003
         """
-        client = LLMClient(model="google/models/gemini-2.5-flash")
+        client = LLMClient(model="google/models/gemini-3.5-flash-lite")
         response = client.chat(
             messages=[{"role": "user", "content": "Say 'test' only"}],
-            max_tokens=5,
+            max_tokens=1000,  # The model thinks first, and thinking counts too
         )
 
         # Verify response structure
@@ -47,15 +48,15 @@ class TestGoogleRealChat:
     def test_chat_with_system_message(self):
         """
         Test chat with system message (converted to prompt).
-        Estimated cost: ~$0.01
+        Estimated cost: under $0.003
         """
-        client = LLMClient(model="google/models/gemini-2.5-flash")
+        client = LLMClient(model="google/models/gemini-3.5-flash-lite")
         response = client.chat(
             messages=[
                 {"role": "system", "content": "Be concise."},
                 {"role": "user", "content": "Say 'ok'"},
             ],
-            max_tokens=5,
+            max_tokens=1000,
         )
 
         assert response.content is not None
@@ -65,12 +66,12 @@ class TestGoogleRealChat:
     def test_chat_with_temperature(self):
         """
         Test chat with temperature parameter.
-        Estimated cost: ~$0.01
+        Estimated cost: under $0.003
         """
-        client = LLMClient(model="google/models/gemini-2.5-flash")
+        client = LLMClient(model="google/models/gemini-3.5-flash-lite")
         response = client.chat(
             messages=[{"role": "user", "content": "Say 'ok'"}],
-            max_tokens=5,
+            max_tokens=1000,
             temperature=0.0,  # Deterministic
         )
 
@@ -98,7 +99,7 @@ class TestGoogleRealErrorHandling:
             # Google might raise different error types for invalid keys
             client.chat(
                 messages=[{"role": "user", "content": "test"}],
-                max_tokens=5,
+                max_tokens=1000,
             )
 
     @pytest.mark.integration
@@ -115,5 +116,5 @@ class TestGoogleRealErrorHandling:
         with pytest.raises((ModelNotFoundError, ProviderError, ValidationError)):
             client.chat(
                 messages=[{"role": "user", "content": "test"}],
-                max_tokens=5,
+                max_tokens=1000,
             )

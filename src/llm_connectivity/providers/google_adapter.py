@@ -26,6 +26,7 @@ from typing import Any, Optional, Union
 import google.generativeai as genai
 
 from llm_connectivity.errors import map_google_exception
+from llm_connectivity.providers._pricing import find_price
 from llm_connectivity.retry import retry_with_backoff
 
 
@@ -39,6 +40,7 @@ class ChatResponse:
     cost: Optional[float]
     provider: str = "google"
     raw_response: Optional[Any] = None
+    finish_reason: Optional[str] = None
 
 
 @dataclass
@@ -70,26 +72,28 @@ class GoogleAdapter:
         adapter = GoogleAdapter(api_key="AIza...")
         response = adapter.chat(
             messages=[{"role": "user", "content": "Hello"}],
-            model="models/gemini-2.5-pro"
+            model="models/gemini-3.8-flash"
         )
 
         # Streaming
-        for chunk in adapter.chat_stream(messages=[...], model="models/gemini-2.5-pro"):
+        for chunk in adapter.chat_stream(messages=[...], model="models/gemini-3.8-flash"):
             print(chunk.content, end="")
     """
 
-    # Chat pricing per 1M tokens (as of 2025-11-14)
-    # Source: https://ai.google.dev/pricing
+    # Chat pricing per 1M tokens (as of 2026-12-25)
+    # Source: https://aistudio.google.com/docs/pricing
+    # Not listed: the 2.5 models. Google sends their requests to newer models.
     PRICING = {
-        "gemini-2.5-pro": {"prompt": 1.25, "completion": 5.00},
-        "gemini-2.5-flash": {"prompt": 0.075, "completion": 0.30},
-        "gemini-2.0-flash": {"prompt": 0.075, "completion": 0.30},
-        "gemini-pro-latest": {"prompt": 0.50, "completion": 1.50},  # Alias
+        "gemini-3.8-flash": {"prompt": 1.50, "completion": 7.50},  # From 2027-01-01
+        "gemini-3.5-flash-lite": {"prompt": 0.30, "completion": 2.50},
+        "gemini-2.5-flash-lite": {"prompt": 0.10, "completion": 0.40},
     }
 
-    # Embeddings pricing per 1M tokens (as of 2025-11-14)
-    # Source: https://ai.google.dev/pricing
+    # Embeddings pricing per 1M tokens (as of 2026-12-25)
+    # Source: https://aistudio.google.com/docs/pricing
     EMBEDDING_PRICING = {
+        "gemini-embedding-001": 0.15,
+        # Shut down; requests for these models fail
         "text-embedding-004": 0.00001,  # Free tier (up to 1M tokens/day)
         "embedding-001": 0.00001,  # Legacy model (free tier)
     }
@@ -157,6 +161,13 @@ class GoogleAdapter:
         """
         return len(text) // 4
 
+    def _finish_reason(self, response: Any) -> Optional[str]:
+        """Return why the reply ended (e.g. "stop", "max_tokens"), or None if it has not."""
+        if not response.candidates or not response.candidates[0].finish_reason:
+            return None
+        reason = response.candidates[0].finish_reason
+        return str(getattr(reason, "name", reason)).lower()
+
     def _calculate_cost(self, usage: dict[str, int], model: str) -> Optional[float]:
         """Calculate cost for request.
 
@@ -167,16 +178,7 @@ class GoogleAdapter:
         Returns:
             Cost in USD, or None if pricing unavailable
         """
-        # Normalize model name (remove models/ prefix)
-        base_model = model.replace("models/", "")
-
-        # Check if model matches known pricing
-        for known_model in self.PRICING.keys():
-            if known_model in base_model:
-                base_model = known_model
-                break
-
-        pricing = self.PRICING.get(base_model)
+        pricing = find_price(self.PRICING, model)
         if not pricing:
             return None
 
@@ -190,7 +192,7 @@ class GoogleAdapter:
     def chat(
         self,
         messages: list[dict[str, str]],
-        model: str = "models/gemini-2.5-pro",
+        model: str = "models/gemini-3.8-flash",
         max_tokens: Optional[int] = None,
         temperature: float = 1.0,
         **kwargs: Any,
@@ -199,7 +201,7 @@ class GoogleAdapter:
 
         Args:
             messages: Chat messages [{"role": "user", "content": "..."}]
-            model: Model name (e.g., "models/gemini-2.5-pro")
+            model: Model name (e.g., "models/gemini-3.8-flash")
             max_tokens: Maximum completion tokens (mapped to max_output_tokens)
             temperature: Sampling temperature (0-2, Google supports 0-2 like OpenAI)
             **kwargs: Additional parameters passed to Google AI API
@@ -227,7 +229,7 @@ class GoogleAdapter:
             generation_config = {
                 "temperature": temperature,
             }
-            if max_tokens:
+            if max_tokens is not None:
                 generation_config["max_output_tokens"] = max_tokens
 
             # Configure safety settings (less restrictive for testing)
@@ -256,8 +258,11 @@ class GoogleAdapter:
                 # Check if response has candidates
                 if hasattr(response, "candidates") and response.candidates:
                     # Response was blocked, return finish reason
-                    finish_reason = response.candidates[0].finish_reason
-                    content = f"[Response blocked by Google safety filters: finish_reason={finish_reason}]"
+                    finish_reason = self._finish_reason(response)
+                    if finish_reason in ("stop", "max_tokens"):
+                        content = ""  # Nothing said, or cut off while still thinking
+                    else:
+                        content = f"[Response blocked by Google safety filters: finish_reason={finish_reason}]"
                 else:
                     raise ValueError(f"Google AI returned empty response: {e}") from e
 
@@ -279,6 +284,7 @@ class GoogleAdapter:
                 cost=cost,
                 provider="google",
                 raw_response=response,
+                finish_reason=self._finish_reason(response),
             )
 
         except Exception as e:
@@ -288,7 +294,7 @@ class GoogleAdapter:
     def chat_stream(
         self,
         messages: list[dict[str, str]],
-        model: str = "models/gemini-2.5-pro",
+        model: str = "models/gemini-3.8-flash",
         max_tokens: Optional[int] = None,
         temperature: float = 1.0,
         **kwargs: Any,
@@ -325,7 +331,7 @@ class GoogleAdapter:
             generation_config = {
                 "temperature": temperature,
             }
-            if max_tokens:
+            if max_tokens is not None:
                 generation_config["max_output_tokens"] = max_tokens
 
             # Configure safety settings (less restrictive for testing)
@@ -348,12 +354,21 @@ class GoogleAdapter:
             )
 
             # Yield chunks as simple iterator
+            finish_reason = None
             for chunk in response:
-                if chunk.text:
-                    yield StreamChunk(content=chunk.text, finish_reason=None, raw_chunk=chunk)
+                finish_reason = self._finish_reason(chunk) or finish_reason
+                try:
+                    text = chunk.text
+                except ValueError:
+                    continue  # A chunk without text, such as the last one
+                if text:
+                    yield StreamChunk(content=text, finish_reason=None, raw_chunk=chunk)
+
+            if finish_reason is None:
+                raise ValueError("Google AI ended the stream without a reason")
 
             # Final chunk
-            yield StreamChunk(content="", finish_reason="stop", raw_chunk=None)
+            yield StreamChunk(content="", finish_reason=finish_reason, raw_chunk=None)
 
         except Exception as e:
             # Map to unified exception hierarchy
@@ -369,16 +384,7 @@ class GoogleAdapter:
         Returns:
             Cost in USD, or None if pricing unavailable
         """
-        # Normalize model name (remove models/ prefix)
-        base_model = model.replace("models/", "")
-
-        # Check if model matches known pricing
-        for known_model in self.EMBEDDING_PRICING.keys():
-            if known_model in base_model:
-                base_model = known_model
-                break
-
-        pricing = self.EMBEDDING_PRICING.get(base_model)
+        pricing = find_price(self.EMBEDDING_PRICING, model)
         if not pricing:
             return None
 
@@ -387,13 +393,16 @@ class GoogleAdapter:
 
     @retry_with_backoff
     def embed(
-        self, texts: Union[str, list[str]], model: str = "models/text-embedding-004", **kwargs: Any
+        self,
+        texts: Union[str, list[str]],
+        model: str = "models/gemini-embedding-001",
+        **kwargs: Any,
     ) -> EmbeddingResponse:
         """Generate embeddings for text(s).
 
         Args:
             texts: Single text string or list of text strings
-            model: Embedding model name (e.g., "models/text-embedding-004")
+            model: Embedding model name (e.g., "models/gemini-embedding-001")
             **kwargs: Additional parameters passed to Google AI API
 
         Returns:

@@ -56,6 +56,7 @@ def mock_anthropic_chat_response():
     """Mock Anthropic chat completion response."""
     response = Mock()
     response.content = [Mock()]
+    response.content[0].type = "text"
     response.content[0].text = "Test response from Anthropic"
     response.model = "claude-3-opus-20240229"
     response.usage = Mock()

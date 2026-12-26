@@ -170,8 +170,12 @@ def map_openai_exception(error: Exception) -> LLMError:
         )
 
     if isinstance(error, BadRequestError):
-        # Check for context window in message
-        if "context" in error_msg.lower() or "token" in error_msg.lower():
+        # The code says it best. "token" in the message also names bad parameters.
+        if (
+            getattr(error, "code", None) == "context_length_exceeded"
+            or "context" in error_msg.lower()
+            or "prompt is too long" in error_msg.lower()
+        ):
             return ContextWindowExceededError(
                 f"OpenAI context window exceeded: {error_msg}",
                 provider="openai",
@@ -241,8 +245,8 @@ def map_anthropic_exception(error: Exception) -> LLMError:
         )
 
     if isinstance(error, AnthropicBadRequestError):
-        # Check for context window in message
-        if "context" in error_msg.lower() or "token" in error_msg.lower():
+        # Check for context window in message. "token" alone also names bad parameters.
+        if "context" in error_msg.lower() or "prompt is too long" in error_msg.lower():
             return ContextWindowExceededError(
                 f"Anthropic context window exceeded: {error_msg}",
                 provider="anthropic",

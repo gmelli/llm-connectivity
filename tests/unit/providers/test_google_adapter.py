@@ -97,12 +97,12 @@ class TestGoogleAdapterChat:
 
             adapter = GoogleAdapter(api_key="test-key")
             messages = [{"role": "user", "content": "Hello"}]
-            response = adapter.chat(messages, model="models/gemini-2.5-pro")
+            response = adapter.chat(messages, model="models/gemini-3.8-flash")
 
             # Assertions
             assert isinstance(response, ChatResponse)
             assert response.content == "Test response from Google"
-            assert response.model == "models/gemini-2.5-pro"
+            assert response.model == "models/gemini-3.8-flash"
             assert response.provider == "google"
             assert response.usage["prompt_tokens"] > 0
             assert response.cost is not None
@@ -162,11 +162,8 @@ class TestGoogleAdapterChatStream:
             mock_model_class.return_value = mock_model
 
             # Create mock chunks
-            chunk1 = Mock()
-            chunk1.text = "Hello"
-
-            chunk2 = Mock()
-            chunk2.text = " world"
+            chunk1 = Mock(text="Hello", candidates=[Mock(finish_reason=None)])
+            chunk2 = Mock(text=" world", candidates=[Mock(finish_reason="STOP")])
 
             mock_model.generate_content.return_value = iter([chunk1, chunk2])
 
@@ -187,8 +184,7 @@ class TestGoogleAdapterChatStream:
             mock_model = Mock()
             mock_model_class.return_value = mock_model
 
-            chunk1 = Mock()
-            chunk1.text = "Test"
+            chunk1 = Mock(text="Test", candidates=[Mock(finish_reason="STOP")])
             mock_model.generate_content.return_value = iter([chunk1])
 
             adapter = GoogleAdapter(api_key="test-key")
@@ -250,8 +246,8 @@ class TestGoogleAdapterEmbeddings:
 class TestGoogleAdapterCostCalculation:
     """Test cost calculation."""
 
-    def test_calculate_cost_gemini_2_5_pro(self):
-        """Test cost calculation for Gemini 2.5 Pro."""
+    def test_calculate_cost_gemini_3_8_flash(self):
+        """Test cost calculation for Gemini 3.8 Flash."""
         with patch("llm_connectivity.providers.google_adapter.genai.configure"):
             adapter = GoogleAdapter(api_key="test-key")
 
@@ -261,10 +257,10 @@ class TestGoogleAdapterCostCalculation:
                 "total_tokens": 2_000_000,
             }
 
-            cost = adapter._calculate_cost(usage, "models/gemini-2.5-pro")
+            cost = adapter._calculate_cost(usage, "models/gemini-3.8-flash")
 
-            # Gemini 2.5 Pro: $1.25 per 1M prompt, $5.00 per 1M completion
-            expected = (1_000_000 / 1_000_000) * 1.25 + (1_000_000 / 1_000_000) * 5.00
+            # Gemini 3.8 Flash: $1.50 per 1M prompt, $7.50 per 1M completion
+            expected = (1_000_000 / 1_000_000) * 1.50 + (1_000_000 / 1_000_000) * 7.50
             assert cost == pytest.approx(expected, rel=1e-6)
 
     def test_calculate_cost_unknown_model(self):

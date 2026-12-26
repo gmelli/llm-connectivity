@@ -2,7 +2,7 @@
 Integration Tests for Real OpenAI API
 
 Tests real OpenAI API calls with cost control.
-Estimated total cost: ~$0.05-0.10
+Estimated total cost: under $0.002 (at most 1000 output tokens per call on gpt-6-luna)
 """
 
 import pytest
@@ -18,18 +18,18 @@ class TestOpenAIRealChat:
     def test_chat_basic(self):
         """
         Test basic chat completion with real OpenAI API.
-        Estimated cost: ~$0.01
+        Estimated cost: under $0.001
         """
-        client = LLMClient(model="openai/gpt-4o-mini")
+        client = LLMClient(model="openai/gpt-6-luna")
         response = client.chat(
             messages=[{"role": "user", "content": "Say 'test' only"}],
-            max_tokens=5,
+            max_tokens=1000,  # The model thinks first, and thinking counts too
         )
 
         # Verify response structure
         assert response.content is not None
         assert len(response.content) > 0
-        assert response.model == "gpt-4o-mini-2024-07-18" or "gpt-4o-mini" in response.model
+        assert "gpt-6-luna" in response.model
         assert response.provider == "openai"
 
         # Verify usage tracking
@@ -43,22 +43,6 @@ class TestOpenAIRealChat:
         assert response.cost > 0
         assert response.cost < 0.01  # Should be very cheap
 
-    @pytest.mark.integration
-    def test_chat_with_temperature(self):
-        """
-        Test chat with temperature parameter.
-        Estimated cost: ~$0.01
-        """
-        client = LLMClient(model="openai/gpt-4o-mini")
-        response = client.chat(
-            messages=[{"role": "user", "content": "Say 'ok'"}],
-            max_tokens=5,
-            temperature=0.0,  # Deterministic
-        )
-
-        assert response.content is not None
-        assert response.cost < 0.01
-
 
 class TestOpenAIRealStreaming:
     """Test real OpenAI streaming."""
@@ -67,13 +51,13 @@ class TestOpenAIRealStreaming:
     def test_streaming_basic(self):
         """
         Test streaming chat completion.
-        Estimated cost: ~$0.01
+        Estimated cost: under $0.001
         """
-        client = LLMClient(model="openai/gpt-4o-mini")
+        client = LLMClient(model="openai/gpt-6-luna")
         chunks = list(
             client.chat_stream(
                 messages=[{"role": "user", "content": "Count to 3"}],
-                max_tokens=15,
+                max_tokens=1000,
             )
         )
 
@@ -107,7 +91,7 @@ class TestOpenAIRealErrorHandling:
         with pytest.raises(AuthenticationError):
             client.chat(
                 messages=[{"role": "user", "content": "test"}],
-                max_tokens=5,
+                max_tokens=1000,
             )
 
     @pytest.mark.integration
@@ -118,11 +102,11 @@ class TestOpenAIRealErrorHandling:
         """
         from llm_connectivity.errors import ContextWindowExceededError, ValidationError
 
-        client = LLMClient(model="openai/gpt-4o-mini")
+        client = LLMClient(model="openai/gpt-6-luna")
 
         # Request more tokens than model supports (should fail)
         with pytest.raises((ValidationError, ContextWindowExceededError)):
             client.chat(
                 messages=[{"role": "user", "content": "test"}],
-                max_tokens=200000,  # Way over gpt-4o-mini limit
+                max_tokens=10_000_000,  # Way over any model's limit
             )

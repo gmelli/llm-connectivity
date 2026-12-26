@@ -7,6 +7,7 @@ Target: 95%+ coverage on openai_adapter.py
 
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
 from llm_connectivity.errors import (
@@ -26,7 +27,7 @@ class TestOpenAIAdapterInitialization:
         """Test initialization with explicit API key."""
         adapter = OpenAIAdapter(api_key="sk-test123")
         assert adapter.client is not None
-        assert adapter.client.timeout == 60.0
+        assert adapter.client.timeout == 600.0
 
     def test_init_with_custom_timeout(self):
         """Test initialization with custom timeout."""
@@ -89,9 +90,9 @@ class TestOpenAIAdapterChat:
 
         adapter.chat(messages, model="gpt-4o", max_tokens=100)
 
-        # Verify max_tokens was passed
+        # Verify max_tokens was passed, under the name current models accept
         call_kwargs = mock_client.chat.completions.create.call_args[1]
-        assert call_kwargs["max_tokens"] == 100
+        assert call_kwargs["max_completion_tokens"] == 100
 
     @patch("llm_connectivity.providers.openai_adapter.OpenAI")
     def test_chat_rate_limit_error(self, mock_openai_class):
@@ -102,8 +103,9 @@ class TestOpenAIAdapterChat:
         mock_openai_class.return_value = mock_client
 
         # Create a mock RateLimitError (OpenAI SDK requires response and body)
-        mock_response = Mock()
-        mock_error = OpenAIRateLimitError("Rate limit exceeded", response=mock_response, body=None)
+        request = httpx.Request("POST", "https://api.example.com")
+        response = httpx.Response(429, request=request)
+        mock_error = OpenAIRateLimitError("Rate limit exceeded", response=response, body=None)
         mock_client.chat.completions.create.side_effect = mock_error
 
         adapter = OpenAIAdapter(api_key="sk-test123")
@@ -153,9 +155,10 @@ class TestOpenAIAdapterChatStream:
         chunks = list(adapter.chat_stream(messages, model="gpt-4o"))
 
         # Verify chunks
-        assert len(chunks) == 2  # Only chunks with content
+        assert len(chunks) == 3  # Two with content, one with the finish reason
         assert chunks[0].content == "Hello"
         assert chunks[1].content == " world"
+        assert chunks[2].finish_reason == "stop"
 
 
 class TestOpenAIAdapterEmbeddings:
@@ -210,8 +213,8 @@ class TestOpenAIAdapterCostCalculation:
 
         cost = adapter._calculate_cost(usage, "gpt-4o")
 
-        # GPT-4o: $0.005 per 1K prompt, $0.015 per 1K completion
-        expected = (1000 / 1000) * 0.005 + (2000 / 1000) * 0.015
+        # GPT-4o: $0.0025 per 1K prompt, $0.01 per 1K completion
+        expected = (1000 / 1000) * 0.0025 + (2000 / 1000) * 0.01
         assert cost == pytest.approx(expected, rel=1e-6)
 
     def test_calculate_cost_unknown_model(self):

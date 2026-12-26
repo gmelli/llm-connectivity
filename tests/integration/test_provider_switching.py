@@ -2,8 +2,8 @@
 Integration Tests for Provider Switching
 
 Tests the CORE VALUE PROPOSITION: switching providers requires only changing the model string.
-Estimated cost per test: ~$0.01-0.02 (ultra-minimal tokens)
-Total estimated cost: ~$0.02-0.04
+Estimated cost per test: under $0.004 (at most 1000 output tokens per call)
+Total estimated cost: under $0.01
 """
 
 import os
@@ -24,7 +24,7 @@ class TestProviderSwitching:
         client = LLMClient(model=model)
         response = client.chat(
             messages=[{"role": "user", "content": "Say 'ok' only"}],
-            max_tokens=5,  # Ultra-minimal for cost control
+            max_tokens=1000,  # The model thinks first, and thinking counts too
         )
 
         # Verify response
@@ -39,13 +39,13 @@ class TestProviderSwitching:
         """
         Test switching from OpenAI to Google - SAME CODE, different model string.
         This is a <1 line change (just the model parameter).
-        Estimated cost: ~$0.02
+        Estimated cost: under $0.004
         """
         # Test with OpenAI
-        self._test_chat_with_model("openai/gpt-4o-mini")
+        self._test_chat_with_model("openai/gpt-6-luna")
 
         # Test with Google - IDENTICAL code, just model string changed
-        self._test_chat_with_model("google/models/gemini-2.5-flash")
+        self._test_chat_with_model("google/models/gemini-3.5-flash-lite")
 
         # ✅ PROOF: Same function, same code, different provider
         # This demonstrates <5 line switching (actually <1 line!)
@@ -55,10 +55,10 @@ class TestProviderSwitching:
     def test_switching_to_anthropic(self):
         """
         Test switching to Anthropic - SAME CODE, different model string.
-        Estimated cost: ~$0.01
+        Estimated cost: under $0.001
         """
         # Test with Anthropic - IDENTICAL code as above
-        self._test_chat_with_model("anthropic/claude-3-haiku-20240307")
+        self._test_chat_with_model("anthropic/claude-haiku-5-5")
 
         # ✅ PROOF: Works with Anthropic using same code pattern
 
@@ -75,7 +75,7 @@ class TestProviderSwitchingStreaming:
         chunks = list(
             client.chat_stream(
                 messages=[{"role": "user", "content": "Say 'hi' only"}],
-                max_tokens=10,  # Slightly higher for reliable streaming
+                max_tokens=1000,
             )
         )
 
@@ -88,10 +88,10 @@ class TestProviderSwitchingStreaming:
     def test_streaming_openai(self):
         """
         Test streaming with OpenAI - validates streaming functionality.
-        Estimated cost: ~$0.01
+        Estimated cost: under $0.001
         """
         # Test streaming with OpenAI (most reliable streaming implementation)
-        self._test_streaming_with_model("openai/gpt-4o-mini")
+        self._test_streaming_with_model("openai/gpt-6-luna")
 
         # ✅ PROOF: Streaming works with same code pattern
 
@@ -100,9 +100,9 @@ class TestProviderSwitchingStreaming:
     def test_streaming_anthropic(self):
         """
         Test streaming with Anthropic - SAME CODE pattern.
-        Estimated cost: ~$0.01
+        Estimated cost: under $0.001
         """
         # Test streaming with Anthropic - IDENTICAL code
-        self._test_streaming_with_model("anthropic/claude-3-haiku-20240307")
+        self._test_streaming_with_model("anthropic/claude-haiku-5-5")
 
         # ✅ PROOF: Anthropic streaming uses same code pattern

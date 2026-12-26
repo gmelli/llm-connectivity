@@ -5,7 +5,7 @@ Tests unified exception hierarchy and provider exception mapping.
 Target: 95%+ coverage on errors.py
 """
 
-from unittest.mock import Mock
+import httpx
 
 from llm_connectivity.errors import (
     AuthenticationError,
@@ -25,11 +25,8 @@ from llm_connectivity.errors import (
 
 # Helper function to create mock response objects
 def create_mock_response():
-    """Create mock response with request attribute for SDK exceptions."""
-    mock_request = Mock()
-    mock_response = Mock()
-    mock_response.request = mock_request
-    return mock_response
+    """Create a real response, because the SDK exceptions read its fields."""
+    return httpx.Response(400, request=httpx.Request("POST", "https://api.example.com"))
 
 
 class TestLLMError:
@@ -155,7 +152,7 @@ class TestMapOpenAIException:
         """Test mapping OpenAI APIConnectionError."""
         from openai import APIConnectionError
 
-        original_error = APIConnectionError(request=None)
+        original_error = APIConnectionError(request=create_mock_response().request)
 
         mapped = map_openai_exception(original_error)
 

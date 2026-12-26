@@ -14,7 +14,8 @@ Key Features:
 Differences from OpenAI:
 - Context manager streaming (async with) vs OpenAI's simple iterator
 - Superior token tracking (pre + post built-in)
-- Different model names (claude-3-opus vs gpt-4)
+- Different model names (claude-opus-5-6 vs gpt-6-luna)
+- No sampling temperature (Claude no longer accepts one)
 - Anthropic-specific headers (anthropic-version, anthropic-beta)
 
 Design Principles:
@@ -25,6 +26,7 @@ Design Principles:
 """
 
 import os
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -32,7 +34,44 @@ from typing import Any, Optional
 from anthropic import Anthropic
 
 from llm_connectivity.errors import map_anthropic_exception
+from llm_connectivity.providers._pricing import find_price
 from llm_connectivity.retry import retry_with_backoff
+
+# Anthropic requires a limit. Current Claude models think before they answer, and
+# thinking counts against it, so a tight limit can leave no room for the answer.
+DEFAULT_MAX_TOKENS = 16000
+
+
+def _split_system(
+    messages: list[dict[str, str]], options: dict[str, Any]
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    """Move leading system messages to the parameter where Claude expects them.
+
+    Args:
+        messages: Chat messages
+        options: Extra request parameters, possibly with a "system" text of their own
+
+    Returns:
+        Tuple of (remaining messages, extra request parameters)
+    """
+    count = 0
+    while count < len(messages) and messages[count].get("role") == "system":
+        count += 1
+    if not count:
+        return messages, options
+    system: Any = "\n\n".join(message["content"] for message in messages[:count])
+    own = options.get("system")
+    if isinstance(own, str):
+        system = f"{system}\n\n{own}"
+    elif own:  # A list of blocks
+        system = [{"type": "text", "text": system}, *own]
+    return messages[count:], {**options, "system": system}
+
+
+def _warn_if_temperature(temperature: float) -> None:
+    """Say so when a caller asks for a temperature that Claude will not apply."""
+    if temperature != 1.0:
+        warnings.warn("Claude no longer accepts a temperature; ignoring it.", stacklevel=2)
 
 
 @dataclass
@@ -45,6 +84,7 @@ class ChatResponse:
     cost: Optional[float]
     provider: str = "anthropic"
     raw_response: Optional[Any] = None
+    finish_reason: Optional[str] = None  # "max_tokens" means the reply was cut off
 
 
 @dataclass
@@ -64,21 +104,24 @@ class AnthropicAdapter:
         adapter = AnthropicAdapter(api_key="sk-ant-...")
         response = adapter.chat(
             messages=[{"role": "user", "content": "Hello"}],
-            model="claude-3-opus-20240229"
+            model="claude-opus-5-6"
         )
 
         # Streaming
-        for chunk in adapter.chat_stream(messages=[...], model="claude-3-opus"):
+        for chunk in adapter.chat_stream(messages=[...], model="claude-opus-5-6"):
             print(chunk.content, end="")
     """
 
-    # Pricing per 1M tokens (as of 2025-11-14)
-    # Source: https://www.anthropic.com/pricing
+    # Pricing per 1M tokens (as of 2026-12-25)
+    # Source: https://platform.claude.com/docs/en/about-claude/pricing
     PRICING = {
+        "claude-opus-5-6": {"prompt": 4.00, "completion": 20.00},
+        "claude-sonnet-5-6": {"prompt": 2.00, "completion": 10.00},
+        "claude-haiku-5-5": {"prompt": 0.10, "completion": 0.50},
+        # Retired by Anthropic; requests for these models fail
         "claude-3-opus-20240229": {"prompt": 15.00, "completion": 75.00},
         "claude-3-sonnet-20240229": {"prompt": 3.00, "completion": 15.00},
         "claude-3-haiku-20240307": {"prompt": 0.25, "completion": 1.25},
-        # Claude 3.5 models (if API key has access)
         "claude-3-5-sonnet-20240620": {"prompt": 3.00, "completion": 15.00},
         "claude-3-5-sonnet-20241022": {"prompt": 3.00, "completion": 15.00},
     }
@@ -87,7 +130,7 @@ class AnthropicAdapter:
         self,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        timeout: float = 60.0,
+        timeout: float = 600.0,
         max_retries: int = 3,
     ):
         """Initialize Anthropic adapter.
@@ -95,7 +138,7 @@ class AnthropicAdapter:
         Args:
             api_key: Anthropic API key (defaults to ANTHROPIC_API_KEY env var)
             base_url: Custom API base URL (for proxies)
-            timeout: Request timeout in seconds
+            timeout: Request timeout in seconds. Models that think can take minutes.
             max_retries: Maximum retry attempts (handled by SDK)
 
         Note: Retry logic is applied via @retry_with_backoff decorator on methods
@@ -136,14 +179,7 @@ class AnthropicAdapter:
         Returns:
             Cost in USD, or None if pricing unavailable
         """
-        # Normalize model name (handle versioned models)
-        base_model = model
-        for known_model in self.PRICING.keys():
-            if known_model in model:
-                base_model = known_model
-                break
-
-        pricing = self.PRICING.get(base_model)
+        pricing = find_price(self.PRICING, model)
         if not pricing:
             return None
 
@@ -157,8 +193,8 @@ class AnthropicAdapter:
     def chat(
         self,
         messages: list[dict[str, str]],
-        model: str = "claude-3-opus-20240229",
-        max_tokens: int = 1024,  # Anthropic requires max_tokens (no optional)
+        model: str = "claude-opus-5-6",
+        max_tokens: Optional[int] = None,
         temperature: float = 1.0,
         **kwargs: Any,
     ) -> ChatResponse:
@@ -166,9 +202,9 @@ class AnthropicAdapter:
 
         Args:
             messages: Chat messages [{"role": "user", "content": "..."}]
-            model: Model name (e.g., "claude-3-opus", "claude-3-sonnet")
-            max_tokens: Maximum completion tokens (REQUIRED by Anthropic)
-            temperature: Sampling temperature (0-1, note: Anthropic uses 0-1 not 0-2)
+            model: Model name (e.g., "claude-opus-5-6", "claude-haiku-5-5")
+            max_tokens: Maximum completion tokens, thinking included (default 16000)
+            temperature: Ignored, with a warning if set. Claude no longer accepts it.
             **kwargs: Additional parameters passed to Anthropic API
 
         Returns:
@@ -179,22 +215,25 @@ class AnthropicAdapter:
 
         Note: Anthropic has superior token tracking (pre + post built-in)
         """
+        _warn_if_temperature(temperature)
+
         # Pre-request token estimation
         estimated_tokens = self._estimate_tokens(messages, model)
         print(f"  Estimated prompt tokens: {estimated_tokens}")
 
         try:
+            messages, kwargs = _split_system(messages, kwargs)
+
             # Call Anthropic API
             response = self.client.messages.create(
                 model=model,
                 messages=messages,  # type: ignore[arg-type]
-                max_tokens=max_tokens,
-                temperature=temperature,
+                max_tokens=DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens,
                 **kwargs,
             )
 
-            # Extract response
-            content = response.content[0].text  # type: ignore[union-attr]
+            # Extract response. Thinking comes first, so text is not always block 0.
+            content = "".join(block.text for block in response.content if block.type == "text")
 
             # Post-request token actuals (from API response)
             # Anthropic provides both input and output tokens (superior to OpenAI)
@@ -214,6 +253,7 @@ class AnthropicAdapter:
                 cost=cost,
                 provider="anthropic",
                 raw_response=response,
+                finish_reason=response.stop_reason,
             )
 
         except Exception as e:
@@ -223,8 +263,8 @@ class AnthropicAdapter:
     def chat_stream(
         self,
         messages: list[dict[str, str]],
-        model: str = "claude-3-opus-20240229",
-        max_tokens: int = 1024,
+        model: str = "claude-opus-5-6",
+        max_tokens: Optional[int] = None,
         temperature: float = 1.0,
         **kwargs: Any,
     ) -> Iterator[StreamChunk]:
@@ -233,8 +273,8 @@ class AnthropicAdapter:
         Args:
             messages: Chat messages
             model: Model name
-            max_tokens: Maximum completion tokens
-            temperature: Sampling temperature
+            max_tokens: Maximum completion tokens, thinking included (default 16000)
+            temperature: Ignored, with a warning if set. Claude no longer accepts it.
             **kwargs: Additional parameters
 
         Yields:
@@ -245,27 +285,29 @@ class AnthropicAdapter:
 
         Note: Abstracts Anthropic's context manager to simple iterator (L002 pattern)
         """
+        _warn_if_temperature(temperature)
+
         # Pre-request token estimation
         estimated_tokens = self._estimate_tokens(messages, model)
         print(f"  Estimated prompt tokens: {estimated_tokens}")
 
         try:
+            messages, kwargs = _split_system(messages, kwargs)
+
             # Call Anthropic streaming API (uses context manager)
             with self.client.messages.stream(
                 model=model,
                 messages=messages,  # type: ignore[arg-type]
-                max_tokens=max_tokens,
-                temperature=temperature,
+                max_tokens=DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens,
                 **kwargs,
             ) as stream:
                 # Abstract context manager to simple iterator
                 for text in stream.text_stream:
                     yield StreamChunk(content=text, finish_reason=None, raw_chunk=None)
 
-                # Final chunk with finish reason
-                yield StreamChunk(
-                    content="", finish_reason="end_turn", raw_chunk=None  # Anthropic terminology
-                )
+                # Final chunk with finish reason (Anthropic terminology, e.g. "end_turn")
+                final = stream.get_final_message()
+                yield StreamChunk(content="", finish_reason=final.stop_reason, raw_chunk=None)
 
         except Exception as e:
             # Map to unified exception hierarchy

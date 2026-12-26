@@ -19,6 +19,7 @@ Design Principles:
 """
 
 import os
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Optional, Union
@@ -26,6 +27,7 @@ from typing import Any, Optional, Union
 from openai import OpenAI
 
 from llm_connectivity.errors import map_openai_exception
+from llm_connectivity.providers._pricing import find_price
 from llm_connectivity.retry import retry_with_backoff
 
 
@@ -40,6 +42,8 @@ class ChatResponse:
         cost: Estimated cost (USD)
         provider: Provider name
         raw_response: Original provider response
+        finish_reason: Why the reply ended. "length" (OpenAI) or "max_tokens"
+            (Anthropic) means it was cut off and may be empty.
     """
 
     content: str
@@ -48,6 +52,7 @@ class ChatResponse:
     cost: Optional[float]
     provider: str = "openai"
     raw_response: Optional[Any] = None
+    finish_reason: Optional[str] = None
 
 
 @dataclass
@@ -94,19 +99,24 @@ class OpenAIAdapter:
         adapter = OpenAIAdapter(api_key="sk-...")
         response = adapter.chat(
             messages=[{"role": "user", "content": "Hello"}],
-            model="gpt-4"
+            model="gpt-6-luna"
         )
 
         # Streaming
-        for chunk in adapter.chat_stream(messages=[...], model="gpt-4"):
+        for chunk in adapter.chat_stream(messages=[...], model="gpt-6-luna"):
             print(chunk.content, end="")
     """
 
-    # Chat pricing per 1K tokens (as of 2025-11-14)
-    # Source: https://openai.com/pricing
-    # Note: Order matters! More specific models first (gpt-4o before gpt-4)
+    # Chat pricing per 1K tokens (as of 2026-12-25)
+    # Source: https://developers.openai.com/api/docs/pricing
     PRICING = {
-        "gpt-4o": {"prompt": 0.005, "completion": 0.015},
+        "gpt-6.3-astra": {"prompt": 0.008, "completion": 0.04},
+        "gpt-6.2-sol": {"prompt": 0.002, "completion": 0.01},
+        "gpt-6-luna": {"prompt": 0.0001, "completion": 0.0005},
+        # Shut down on 2027-01-14
+        "gpt-4o": {"prompt": 0.0025, "completion": 0.01},
+        "gpt-4o-mini": {"prompt": 0.00015, "completion": 0.0006},
+        # Shut down on 2026-10-23; requests for these models fail
         "gpt-4-turbo": {"prompt": 0.01, "completion": 0.03},
         "gpt-4": {"prompt": 0.03, "completion": 0.06},
         "gpt-3.5-turbo": {"prompt": 0.0005, "completion": 0.0015},
@@ -124,7 +134,7 @@ class OpenAIAdapter:
         self,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        timeout: float = 60.0,
+        timeout: float = 600.0,
         max_retries: int = 3,
     ):
         """Initialize OpenAI adapter.
@@ -132,7 +142,7 @@ class OpenAIAdapter:
         Args:
             api_key: OpenAI API key (defaults to OPENAI_API_KEY env var)
             base_url: Custom API base URL (for proxies/local models)
-            timeout: Request timeout in seconds
+            timeout: Request timeout in seconds. Models that think can take minutes.
             max_retries: Maximum retry attempts (handled by SDK)
 
         Note: Retry logic is applied via @retry_with_backoff decorator on methods
@@ -143,6 +153,20 @@ class OpenAIAdapter:
             timeout=timeout,
             max_retries=0,  # We handle retries ourselves via decorator
         )
+
+    def _options(self, model: str, max_tokens: Optional[int], temperature: float) -> dict[str, Any]:
+        """Build the optional request parameters under the names the model accepts.
+
+        OpenAI renamed max_tokens, and its current models reject the old name. Other
+        models behind an OpenAI-compatible server may know only the old one.
+        """
+        is_openai = re.match(r"(ft:)?(gpt|chatgpt|o\d)", model.rsplit("/", 1)[-1]) is not None
+        options: dict[str, Any] = {}
+        if max_tokens is not None:
+            options["max_completion_tokens" if is_openai else "max_tokens"] = max_tokens
+        if temperature != 1.0 or not is_openai:
+            options["temperature"] = temperature
+        return options
 
     def _estimate_tokens(self, messages: list[dict[str, str]], model: str) -> int:
         """Estimate token count for messages (pre-request).
@@ -173,14 +197,7 @@ class OpenAIAdapter:
         Returns:
             Cost in USD, or None if pricing unavailable
         """
-        # Normalize model name (handle versioned models)
-        base_model = model
-        for known_model in self.PRICING.keys():
-            if known_model in model:
-                base_model = known_model
-                break
-
-        pricing = self.PRICING.get(base_model)
+        pricing = find_price(self.PRICING, model)
         if not pricing:
             return None
 
@@ -193,7 +210,7 @@ class OpenAIAdapter:
     def chat(
         self,
         messages: list[dict[str, str]],
-        model: str = "gpt-4o",
+        model: str = "gpt-6-luna",
         max_tokens: Optional[int] = None,
         temperature: float = 1.0,
         **kwargs: Any,
@@ -202,9 +219,9 @@ class OpenAIAdapter:
 
         Args:
             messages: Chat messages [{"role": "user", "content": "..."}]
-            model: Model name (e.g., "gpt-4", "gpt-4o", "gpt-3.5-turbo")
-            max_tokens: Maximum completion tokens
-            temperature: Sampling temperature (0-2)
+            model: Model name (e.g., "gpt-6-luna", "gpt-6.2-sol")
+            max_tokens: Maximum completion tokens, reasoning included
+            temperature: Sampling temperature. Many current models accept only 1.0.
             **kwargs: Additional parameters passed to OpenAI API
 
         Returns:
@@ -222,8 +239,7 @@ class OpenAIAdapter:
             response = self.client.chat.completions.create(
                 model=model,
                 messages=messages,  # type: ignore[arg-type]
-                max_tokens=max_tokens,
-                temperature=temperature,
+                **self._options(model, max_tokens, temperature),
                 **kwargs,
             )
 
@@ -247,6 +263,7 @@ class OpenAIAdapter:
                 cost=cost,
                 provider="openai",
                 raw_response=response,
+                finish_reason=response.choices[0].finish_reason,
             )
 
         except Exception as e:
@@ -256,7 +273,7 @@ class OpenAIAdapter:
     def chat_stream(
         self,
         messages: list[dict[str, str]],
-        model: str = "gpt-4o",
+        model: str = "gpt-6-luna",
         max_tokens: Optional[int] = None,
         temperature: float = 1.0,
         **kwargs: Any,
@@ -266,8 +283,8 @@ class OpenAIAdapter:
         Args:
             messages: Chat messages
             model: Model name
-            max_tokens: Maximum completion tokens
-            temperature: Sampling temperature
+            max_tokens: Maximum completion tokens, reasoning included
+            temperature: Sampling temperature. Many current models accept only 1.0.
             **kwargs: Additional parameters
 
         Yields:
@@ -287,20 +304,23 @@ class OpenAIAdapter:
             stream = self.client.chat.completions.create(
                 model=model,
                 messages=messages,  # type: ignore[arg-type]
-                max_tokens=max_tokens,
-                temperature=temperature,
                 stream=True,
+                **self._options(model, max_tokens, temperature),
                 **kwargs,
             )
 
             # Yield chunks as simple iterator (Pythonic pattern from L002)
             for chunk in stream:
+                if not chunk.choices:  # type: ignore[union-attr]
+                    continue  # Some servers send usage in a chunk of its own
                 delta = chunk.choices[0].delta  # type: ignore[union-attr]
                 finish_reason = chunk.choices[0].finish_reason  # type: ignore[union-attr]
 
-                if delta.content:
+                # The chunk with the finish reason usually has no content. Pass it on, or
+                # a reply that was cut off looks complete.
+                if delta.content or finish_reason:
                     yield StreamChunk(
-                        content=delta.content, finish_reason=finish_reason, raw_chunk=chunk
+                        content=delta.content or "", finish_reason=finish_reason, raw_chunk=chunk
                     )
 
                 if finish_reason:

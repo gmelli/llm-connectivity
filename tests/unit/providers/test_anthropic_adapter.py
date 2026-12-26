@@ -25,7 +25,7 @@ class TestAnthropicAdapterInitialization:
         """Test initialization with explicit API key."""
         adapter = AnthropicAdapter(api_key="sk-ant-test123")
         assert adapter.client is not None
-        assert adapter.client.timeout == 60.0
+        assert adapter.client.timeout == 600.0
 
     def test_init_with_custom_timeout(self):
         """Test initialization with custom timeout."""
@@ -80,6 +80,7 @@ class TestAnthropicAdapterChat:
         # Mock response
         mock_response = Mock()
         mock_response.content = [Mock()]
+        mock_response.content[0].type = "text"
         mock_response.content[0].text = "Response"
         mock_response.model = "claude-3-opus-20240229"
         mock_response.usage = Mock(input_tokens=10, output_tokens=20)
@@ -132,6 +133,7 @@ class TestAnthropicAdapterChatStream:
         mock_stream.__enter__.return_value = mock_stream
         mock_stream.__exit__.return_value = False
         mock_stream.text_stream = iter(["Hello", " ", "world"])
+        mock_stream.get_final_message.return_value.stop_reason = "end_turn"
 
         mock_client.messages.stream.return_value = mock_stream
 

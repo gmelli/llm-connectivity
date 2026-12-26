@@ -12,7 +12,7 @@ Key Features:
 
 Usage Examples:
     # Approach 1: Model string (quick, 80% use case)
-    client = LLMClient(model="openai/gpt-4")
+    client = LLMClient(model="openai/gpt-6-luna")
     response = client.chat(messages=[{"role": "user", "content": "Hello"}])
 
     # Approach 2: Provider object (advanced, 20% use case)
@@ -22,7 +22,7 @@ Usage Examples:
     response = client.chat(messages=[...])
 
     # Provider switching (<5 lines)
-    # Change line 1: model="openai/gpt-4" → model="anthropic/claude-3-sonnet"
+    # Change line 1: model="openai/gpt-6-luna" → model="anthropic/claude-sonnet-5-6"
     # Done! (validates L002 target)
 """
 
@@ -45,7 +45,7 @@ class LLMClient:
     """Unified LLM client supporting multiple providers.
 
     Supports two initialization patterns:
-    1. Model string: "provider/model-name" (e.g., "openai/gpt-4")
+    1. Model string: "provider/model-name" (e.g., "openai/gpt-6-luna")
     2. Provider object: Pre-configured adapter instance
 
     Attributes:
@@ -63,7 +63,7 @@ class LLMClient:
 
         Args:
             model: Model string in format "provider/model-name"
-                   Examples: "openai/gpt-4", "openai/gpt-4o", "openai/gpt-3.5-turbo"
+                   Examples: "openai/gpt-6-luna", "anthropic/claude-opus-5-6"
             provider: Pre-configured provider adapter (advanced usage)
             **kwargs: Additional arguments passed to provider adapter
 
@@ -72,7 +72,7 @@ class LLMClient:
 
         Examples:
             # Simple usage (model string)
-            client = LLMClient(model="openai/gpt-4")
+            client = LLMClient(model="openai/gpt-6-luna")
 
             # Advanced usage (provider object)
             adapter = OpenAIAdapter(api_key="...", timeout=120)
@@ -107,7 +107,7 @@ class LLMClient:
         if "/" not in model_string:
             raise ValueError(
                 f"Invalid model string format: '{model_string}'. "
-                f"Expected format: 'provider/model-name' (e.g., 'openai/gpt-4')"
+                f"Expected format: 'provider/model-name' (e.g., 'openai/gpt-6-luna')"
             )
 
         provider_name, model_name = model_string.split("/", 1)
@@ -121,18 +121,18 @@ class LLMClient:
         else:
             raise ValueError(f"Unsupported provider: '{provider_name}'")
 
-    def _extract_model_name(self, model: Optional[str]) -> str:
-        """Extract model name from model string or use default.
+    def _extract_model_name(self, model: Optional[str]) -> Optional[str]:
+        """Extract model name from model string.
 
         Args:
             model: Model string or None
 
         Returns:
-            Model name (without provider prefix)
+            Model name (without provider prefix), or None to use the provider's default
         """
         if model and "/" in model:
             return model.split("/", 1)[1]
-        return model or "gpt-4o"  # Default model
+        return model
 
     def chat(
         self,
@@ -149,8 +149,9 @@ class LLMClient:
         Args:
             messages: Chat messages [{"role": "user", "content": "..."}]
             model: Model name (optional, overrides client model)
-            max_tokens: Maximum completion tokens
-            temperature: Sampling temperature (0-2)
+            max_tokens: Maximum completion tokens, including any the model spends thinking
+            temperature: Sampling temperature. Many current models accept only 1.0, and
+                Claude ignores it with a warning.
             **kwargs: Additional provider-specific parameters
 
         Returns:
@@ -164,13 +165,14 @@ class LLMClient:
                 messages=[{"role": "user", "content": "Hello"}]
             )
             print(response.content)
-            print(f"Cost: ${response.cost:.4f}")
+            print(f"Cost: ${response.cost:.6f}")
         """
         model_name = self._extract_model_name(model or self.model)
+        if model_name:
+            kwargs["model"] = model_name
 
         return self.provider.chat(  # type: ignore[no-any-return]
             messages=messages,
-            model=model_name,
             max_tokens=max_tokens,
             temperature=temperature,
             **kwargs,
@@ -204,11 +206,12 @@ class LLMClient:
                 print(chunk.content, end="", flush=True)
         """
         model_name = self._extract_model_name(model or self.model)
+        if model_name:
+            kwargs["model"] = model_name
 
         yield from self.provider.chat_stream(  # type: ignore[misc]
             messages=messages,
-            model=model_name,
-            max_tokens=max_tokens,  # type: ignore[arg-type]
+            max_tokens=max_tokens,
             temperature=temperature,
             **kwargs,
         )
@@ -273,8 +276,8 @@ class LLMClient:
             String representation showing provider and model configuration.
 
         Example:
-            >>> client = LLMClient(model="openai/gpt-4o")
+            >>> client = LLMClient(model="openai/gpt-6-luna")
             >>> print(repr(client))
-            LLMClient(provider=<OpenAIAdapter>, model=openai/gpt-4o)
+            LLMClient(provider=<OpenAIAdapter>, model=openai/gpt-6-luna)
         """
         return f"LLMClient(provider={self.provider}, model={self.model})"
