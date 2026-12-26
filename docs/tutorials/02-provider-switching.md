@@ -28,13 +28,13 @@ Traditional LLM integration locks you into a single provider:
 from openai import OpenAI
 client = OpenAI(api_key="...")
 response = client.chat.completions.create(
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     messages=[...]
 )
 
 # Want to switch to Google? Rewrite everything! ❌
 from google.generativeai import GenerativeModel
-model = GenerativeModel("gemini-2.5-flash")
+model = GenerativeModel("gemini-3.5-flash-lite")
 response = model.generate_content(...)  # Different API!
 ```
 
@@ -48,11 +48,11 @@ With `llm-connectivity`, switching providers requires **only changing the model 
 from llm_connectivity import LLMClient
 
 # OpenAI version
-client = LLMClient(model="openai/gpt-4o-mini")
+client = LLMClient(model="openai/gpt-6-luna")
 response = client.chat(messages=[{"role": "user", "content": "Hello!"}])
 
 # Google version (ONLY 1 LINE DIFFERENT!)
-client = LLMClient(model="google/models/gemini-2.5-flash")
+client = LLMClient(model="google/models/gemini-3.5-flash-lite")
 response = client.chat(messages=[{"role": "user", "content": "Hello!"}])  # SAME CODE ✅
 ```
 
@@ -75,7 +75,7 @@ def chat_with_llm(model_string, prompt):
     client = LLMClient(model=model_string)
     response = client.chat(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=100
+        max_tokens=1000  # Includes thinking
     )
     return response.content
 ```
@@ -84,15 +84,15 @@ def chat_with_llm(model_string, prompt):
 
 ```python
 # OpenAI
-response = chat_with_llm("openai/gpt-4o-mini", "Explain quantum computing")
+response = chat_with_llm("openai/gpt-6-luna", "Explain quantum computing")
 print(f"OpenAI: {response}")
 
 # Google (SAME FUNCTION!)
-response = chat_with_llm("google/models/gemini-2.5-flash", "Explain quantum computing")
+response = chat_with_llm("google/models/gemini-3.5-flash-lite", "Explain quantum computing")
 print(f"Google: {response}")
 
 # Anthropic (SAME FUNCTION!)
-response = chat_with_llm("anthropic/claude-3-haiku-20240307", "Explain quantum computing")
+response = chat_with_llm("anthropic/claude-haiku-5-5", "Explain quantum computing")
 print(f"Anthropic: {response}")
 ```
 
@@ -105,12 +105,12 @@ import os
 
 def get_best_model():
     """Select cheapest available provider."""
-    if os.getenv("GOOGLE_AI_API_KEY"):
-        return "google/models/gemini-2.5-flash"  # Cheapest!
-    elif os.getenv("OPENAI_API_KEY"):
-        return "openai/gpt-4o-mini"
+    if os.getenv("OPENAI_API_KEY"):
+        return "openai/gpt-6-luna"  # $0.10 in / $0.50 out per 1M tokens
     elif os.getenv("ANTHROPIC_API_KEY"):
-        return "anthropic/claude-3-haiku-20240307"
+        return "anthropic/claude-haiku-5-5"  # Same price
+    elif os.getenv("GOOGLE_AI_API_KEY"):
+        return "google/models/gemini-3.5-flash-lite"  # $0.30 in / $2.50 out
     else:
         raise ValueError("No API keys configured!")
 
@@ -126,24 +126,22 @@ All models use the pattern: `{provider}/{model-name}`
 
 ### OpenAI Models
 ```python
-"openai/gpt-4o"
-"openai/gpt-4o-mini"
-"openai/gpt-4-turbo"
-"openai/gpt-3.5-turbo"
+"openai/gpt-6.3-astra"
+"openai/gpt-6.2-sol"
+"openai/gpt-6-luna"
 ```
 
 ### Google Models
 ```python
-"google/models/gemini-2.5-pro"
-"google/models/gemini-2.5-flash"
-"google/models/gemini-2.0-flash"
+"google/models/gemini-3.8-flash"
+"google/models/gemini-3.5-flash-lite"
 ```
 
 ### Anthropic Models
 ```python
-"anthropic/claude-3-5-sonnet-20241022"
-"anthropic/claude-3-opus-20240229"
-"anthropic/claude-3-haiku-20240307"
+"anthropic/claude-opus-5-6"
+"anthropic/claude-sonnet-5-6"
+"anthropic/claude-haiku-5-5"
 ```
 
 ## Response Format (Unified Across Providers)
@@ -155,29 +153,36 @@ response = client.chat(messages=[...])
 
 # Access response data (same for ALL providers!)
 print(response.content)                    # "Hello! How can I help?"
-print(response.model)                      # "gpt-4o-mini-2024-07-18"
+print(response.model)                      # "gpt-6-luna"
 print(response.provider)                   # "openai"
 print(response.usage)                      # {"prompt_tokens": 10, ...}
-print(response.cost)                       # 0.00003 (USD)
+print(response.cost)                       # Estimated cost in USD
+print(response.finish_reason)              # "stop"
 ```
+
+The values of `finish_reason` are the provider's own words. A reply that `max_tokens` cut off has `"length"` (OpenAI) or `"max_tokens"` (Anthropic, Google).
 
 ## Real-World Example: Fallback Strategy
 
 Use primary provider, fall back to alternatives if unavailable:
 
 ```python
+import os
+
 from llm_connectivity import LLMClient
 from llm_connectivity.errors import RateLimitError, NetworkError
 
 def chat_with_fallback(prompt):
     """Try primary provider, fall back to alternatives."""
     providers = [
-        "openai/gpt-4o-mini",         # Try OpenAI first
-        "google/models/gemini-2.5-flash",   # Fall back to Google
-        "anthropic/claude-3-haiku-20240307" # Last resort: Anthropic
+        ("OPENAI_API_KEY", "openai/gpt-6-luna"),                       # Try OpenAI first
+        ("GOOGLE_AI_API_KEY", "google/models/gemini-3.5-flash-lite"),  # Fall back to Google
+        ("ANTHROPIC_API_KEY", "anthropic/claude-haiku-5-5"),           # Last resort: Anthropic
     ]
 
-    for model in providers:
+    for key, model in providers:
+        if not os.getenv(key):
+            continue  # Without a key the client raises an error
         try:
             client = LLMClient(model=model)
             return client.chat(messages=[{"role": "user", "content": prompt}])
@@ -199,7 +204,7 @@ See [`docs/examples/provider_switching.py`](../examples/provider_switching.py) f
 ## Key Takeaways
 
 ✅ **<1 line switching**: Only model string changes
-✅ **Same API**: `.chat()`, `.chat_stream()`, `.embed()` work identically
+✅ **Same API**: `.chat()` and `.chat_stream()` work with every provider, `.embed()` with OpenAI and Google
 ✅ **Same response format**: Unified `ChatResponse` across all providers
 ✅ **No rewrites**: Provider-agnostic code from day one
 ✅ **Dynamic selection**: Choose provider at runtime based on cost, availability, or features

@@ -19,18 +19,22 @@
 
 LLM APIs charge per token (roughly 4 characters = 1 token):
 
-### Price Comparison (as of 2025)
+### Price Comparison (as of 2026-12-25)
 
 | Model | Input (per 1M tokens) | Output (per 1M tokens) | Relative Cost |
 |-------|---------------------|----------------------|---------------|
-| GPT-4o | $2.50 | $10.00 | High |
-| **GPT-4o-mini** | **$0.15** | **$0.60** | **Low** ⭐ |
-| Claude Opus | $15.00 | $75.00 | Very High |
-| **Claude Haiku** | **$0.25** | **$1.25** | **Low** ⭐ |
-| Gemini Pro | $1.25 | $5.00 | Medium |
-| **Gemini Flash** | **$0.075** | **$0.30** | **Lowest** ⭐ |
+| `gpt-6.3-astra` | $8.00 | $40.00 | Very High |
+| `gpt-6.2-sol` | $2.00 | $10.00 | High |
+| **`gpt-6-luna`** | **$0.10** | **$0.50** | **Lowest** ⭐ |
+| `claude-opus-5-6` | $4.00 | $20.00 | Very High |
+| `claude-sonnet-5-6` | $2.00 | $10.00 | High |
+| **`claude-haiku-5-5`** | **$0.10** | **$0.50** | **Lowest** ⭐ |
+| `gemini-3.8-flash` (price from 2027-01-01) | $1.50 | $7.50 | Medium |
+| **`gemini-3.5-flash-lite`** | **$0.30** | **$2.50** | **Low** ⭐ |
 
-**Key Insight**: Cheapest models are 15-60x less expensive than premium models!
+**Key Insight**: Per token, the cheapest models cost 20-80x less than the high-priced ones!
+
+These models think before they answer, and thinking is part of the output tokens. A model that thinks longer costs more for the same answer.
 
 ## Strategy 1: Choose Cost-Effective Models
 
@@ -42,28 +46,28 @@ from llm_connectivity import LLMClient
 # Simple tasks: Use cheapest models
 def simple_task(prompt):
     """Classification, extraction, simple Q&A"""
-    client = LLMClient(model="google/models/gemini-2.5-flash")  # Cheapest!
+    client = LLMClient(model="openai/gpt-6-luna")  # Cheapest!
     return client.chat(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=50
+        max_tokens=1000
     )
 
 # Complex tasks: Use capable but not premium
 def complex_task(prompt):
     """Reasoning, analysis, creative writing"""
-    client = LLMClient(model="openai/gpt-4o-mini")  # Good balance
+    client = LLMClient(model="google/models/gemini-3.5-flash-lite")  # Still low cost
     return client.chat(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=500
+        max_tokens=4000
     )
 
 # Critical tasks only: Premium models
 def critical_task(prompt):
     """Mission-critical, high-stakes decisions"""
-    client = LLMClient(model="openai/gpt-4o")  # Use sparingly!
+    client = LLMClient(model="openai/gpt-6.2-sol")  # Use sparingly!
     return client.chat(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=200
+        max_tokens=4000
     )
 ```
 
@@ -74,65 +78,76 @@ def compare_costs():
     """See actual cost differences."""
     prompt = "Explain AI in one sentence"
     models = [
-        "google/models/gemini-2.5-flash",  # Cheapest
-        "openai/gpt-4o-mini",              # Low cost
-        "openai/gpt-4o",                   # Premium
+        "openai/gpt-6-luna",                    # Cheapest
+        "google/models/gemini-3.5-flash-lite",  # Low cost
+        "openai/gpt-6.2-sol",                   # Premium
     ]
 
     for model in models:
         client = LLMClient(model=model)
         response = client.chat(
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=30
+            max_tokens=1000
         )
         print(f"{model}: ${response.cost:.6f}")
 
-    # Output:
-    # gemini-2.5-flash: $0.000008
-    # gpt-4o-mini: $0.000015
-    # gpt-4o: $0.000250  (31x more expensive!)
+    # Prints one cost per model.
+    # Per token, gpt-6.2-sol costs 20x as much as gpt-6-luna.
 ```
+
+The Google cost can be too low in this comparison. The package estimates Google token counts from the length of the text and leaves out thinking.
 
 ## Strategy 2: Limit Token Usage
 
 ### Set Appropriate max_tokens
 
 ```python
-client = LLMClient(model="openai/gpt-4o-mini")
+client = LLMClient(model="openai/gpt-6-luna")
 
-# Bad: No limit (expensive!)
-response = client.chat(messages=[...])  # Could use 1000+ tokens
-cost_unlimited = response.cost  # $0.000600
+# Bad: No limit (cost is open-ended)
+response = client.chat(messages=[...])
 
-# Good: Set reasonable limit
-response = client.chat(messages=[...], max_tokens=100)
-cost_limited = response.cost  # $0.000060 (10x cheaper!)
+# Bad: Limit too small (thinking uses it up, the reply can be empty)
+response = client.chat(messages=[...], max_tokens=50)
+
+# Good: Room for thinking and answer, and a ceiling on the cost
+response = client.chat(messages=[...], max_tokens=1000)
+# 1000 output tokens on gpt-6-luna cost at most $0.0005
+
+if response.finish_reason in ("length", "max_tokens"):
+    print("The reply was cut off - raise max_tokens")
 ```
+
+`max_tokens` is a ceiling, not a way to get a short answer. You still pay for the tokens used before the cut-off. To get a short answer, ask for one in the prompt.
+
+`finish_reason` tells you that the limit was reached: `"length"` for OpenAI, `"max_tokens"` for Anthropic and Google.
 
 ### Token Limit Guidelines
 
 | Task Type | Recommended max_tokens |
 |-----------|----------------------|
-| Yes/No questions | 10-20 |
-| Single sentence | 30-50 |
-| Paragraph | 100-200 |
-| Short article | 500-1000 |
-| Long content | 1500-2000 |
+| Yes/No questions, single sentence, paragraph | 1000 or more |
+| Short article | 2000 or more |
+| Long content | 4000 or more |
+
+These are starting points, not measurements. How much a model thinks depends on the model and the task. Raise the limit if `finish_reason` shows that replies are cut off.
 
 ### Monitor Token Usage
+
+`response.cost` is `None` for a model that is not in the package's price list. The examples in this tutorial use listed models. With other models, check for `None` first.
 
 ```python
 def chat_with_budget(prompt, budget_usd=0.01):
     """Only proceed if within budget."""
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
 
     response = client.chat(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=100
+        max_tokens=1000
     )
 
     if response.cost > budget_usd:
-        print(f"⚠️  Cost ${response.cost:.4f} exceeds budget ${budget_usd}")
+        print(f"⚠️  Cost ${response.cost:.6f} exceeds budget ${budget_usd}")
     else:
         print(f"✅ Cost ${response.cost:.6f} within budget")
 
@@ -155,28 +170,13 @@ thorough as you can possibly be in your explanation. Thank you!
 # Good: Concise prompt (saves tokens)
 prompt_concise = "Explain machine learning in 2 sentences"
 
-# Concise version costs ~70% less on prompt tokens!
+# The concise version uses far fewer prompt tokens,
+# and it asks for a short answer, which saves output tokens too
 ```
 
-### Reuse System Messages
+### Keep Conversations Short
 
-```python
-# Bad: Repeat context every request
-for question in questions:
-    client.chat(messages=[
-        {"role": "system", "content": "You are a Python expert..."},  # Repeated!
-        {"role": "user", "content": question}
-    ])
-
-# Good: Maintain conversation context
-messages = [{"role": "system", "content": "You are a Python expert..."}]
-
-for question in questions:
-    messages.append({"role": "user", "content": question})
-    response = client.chat(messages=messages)
-    messages.append({"role": "assistant", "content": response.content})
-    # System message only counted once!
-```
+Every request is billed for all of `messages`: the system message and every earlier question and answer. Send independent questions as separate requests, and keep the system message short.
 
 ## Strategy 4: Track and Monitor Costs
 
@@ -190,7 +190,7 @@ class CostTracker:
         self.total_cost = 0.0
         self.request_count = 0
 
-    def chat(self, model, messages, max_tokens=100):
+    def chat(self, model, messages, max_tokens=1000):
         client = LLMClient(model=model)
         response = client.chat(messages=messages, max_tokens=max_tokens)
 
@@ -201,20 +201,17 @@ class CostTracker:
 
     def report(self):
         print(f"Total requests: {self.request_count}")
-        print(f"Total cost: ${self.total_cost:.4f}")
+        print(f"Total cost: ${self.total_cost:.6f}")
         print(f"Average cost: ${self.total_cost / self.request_count:.6f}")
 
 # Usage
 tracker = CostTracker()
 
-tracker.chat("openai/gpt-4o-mini", [{"role": "user", "content": "Hello"}])
-tracker.chat("openai/gpt-4o-mini", [{"role": "user", "content": "Goodbye"}])
+tracker.chat("openai/gpt-6-luna", [{"role": "user", "content": "Hello"}])
+tracker.chat("openai/gpt-6-luna", [{"role": "user", "content": "Goodbye"}])
 
 tracker.report()
-# Output:
-# Total requests: 2
-# Total cost: $0.0003
-# Average cost: $0.000150
+# Prints the number of requests, the total cost and the average cost
 ```
 
 ### Daily Budget Enforcement
@@ -227,7 +224,7 @@ class BudgetEnforcer:
         self.daily_budget = daily_budget_usd
         self.daily_spend = 0.0
 
-    def chat(self, model, messages, max_tokens=100):
+    def chat(self, model, messages, max_tokens=1000):
         client = LLMClient(model=model)
         response = client.chat(messages=messages, max_tokens=max_tokens)
 
@@ -236,15 +233,15 @@ class BudgetEnforcer:
         if self.daily_spend > self.daily_budget:
             raise RuntimeError(
                 f"Daily budget ${self.daily_budget} exceeded! "
-                f"Current spend: ${self.daily_spend:.4f}"
+                f"Current spend: ${self.daily_spend:.6f}"
             )
 
-        print(f"Remaining budget: ${self.daily_budget - self.daily_spend:.4f}")
+        print(f"Remaining budget: ${self.daily_budget - self.daily_spend:.6f}")
         return response
 
 # Usage
 enforcer = BudgetEnforcer(daily_budget_usd=0.50)
-response = enforcer.chat("openai/gpt-4o-mini", [{"role": "user", "content": "test"}])
+response = enforcer.chat("openai/gpt-6-luna", [{"role": "user", "content": "test"}])
 ```
 
 ## Strategy 5: Dynamic Model Selection
@@ -256,12 +253,12 @@ import os
 
 def get_cheapest_model():
     """Select cheapest available provider."""
-    if os.getenv("GOOGLE_AI_API_KEY"):
-        return "google/models/gemini-2.5-flash"  # Cheapest!
-    elif os.getenv("OPENAI_API_KEY"):
-        return "openai/gpt-4o-mini"
+    if os.getenv("OPENAI_API_KEY"):
+        return "openai/gpt-6-luna"  # $0.10 in / $0.50 out per 1M tokens
     elif os.getenv("ANTHROPIC_API_KEY"):
-        return "anthropic/claude-3-haiku-20240307"
+        return "anthropic/claude-haiku-5-5"  # Same price
+    elif os.getenv("GOOGLE_AI_API_KEY"):
+        return "google/models/gemini-3.5-flash-lite"  # $0.30 in / $2.50 out
     else:
         raise ValueError("No API keys configured!")
 
@@ -275,47 +272,50 @@ client = LLMClient(model=get_cheapest_model())
 def get_model_for_task(complexity="simple"):
     """Select model based on task complexity."""
     tiers = {
-        "simple": "google/models/gemini-2.5-flash",  # $0.075/1M
-        "medium": "openai/gpt-4o-mini",              # $0.15/1M
-        "complex": "anthropic/claude-3-5-sonnet",    # $3.00/1M (only when needed!)
+        "simple": "openai/gpt-6-luna",                    # $0.10/1M input
+        "medium": "google/models/gemini-3.5-flash-lite",  # $0.30/1M input
+        "complex": "anthropic/claude-sonnet-5-6",         # $2.00/1M input (only when needed!)
     }
     return tiers.get(complexity, tiers["medium"])
 
 # Use appropriate tier
-response = client.chat(model=get_model_for_task("simple"), messages=[...])
+client = LLMClient(model=get_model_for_task("simple"))
+response = client.chat(messages=[...])
 ```
 
 ## Complete Working Example
 
 See [`docs/examples/cost_optimization.py`](../examples/cost_optimization.py) for comprehensive cost optimization demonstrations.
 
-Run it:
+Run it from a copy of the repository, because `pip install` does not include the examples:
 ```bash
+git clone https://github.com/gmelli/llm-connectivity.git
+cd llm-connectivity
 python docs/examples/cost_optimization.py
 ```
 
 ## Cost Optimization Checklist
 
 ✅ **Choose wisely**: Use cheapest model that meets quality requirements
-✅ **Set limits**: Always specify `max_tokens` appropriate for task
+✅ **Set limits**: Always specify `max_tokens`, 1000 or more so that thinking fits
 ✅ **Be concise**: Shorter prompts = lower costs
 ✅ **Track spending**: Monitor costs per request and per session
 ✅ **Enforce budgets**: Prevent runaway costs with spending limits
-✅ **Compare providers**: Google Flash often 50%+ cheaper than alternatives
+✅ **Compare providers**: `gpt-6-luna` and `claude-haiku-5-5` have the lowest prices in the table above
 
 ## Quick Wins
 
-1. **Switch to cheaper models**: Often 10-60x cost reduction with minimal quality loss
-2. **Set max_tokens=50**: For simple tasks, prevents over-generation
-3. **Use Gemini Flash**: Cheapest option for most tasks ($0.075/1M vs $0.15-$15/1M)
+1. **Switch to cheaper models**: 20-80x lower price per token (check quality first!)
+2. **Ask for short answers**: Say so in the prompt, and keep `max_tokens` at 1000 or more
+3. **Use `gpt-6-luna` or `claude-haiku-5-5`**: Lowest prices in the table ($0.10/1M input vs $0.30-$8.00/1M)
 
 ## Key Takeaways
 
-✅ **Model choice matters most**: 15-60x cost difference between models
-✅ **Token limits are critical**: Set `max_tokens` to prevent over-spending
+✅ **Model choice matters most**: Up to 80x price difference between models
+✅ **Token limits are critical**: Set `max_tokens` to cap spending, and check `finish_reason`
 ✅ **Monitor religiously**: Track `response.cost` on every request
 ✅ **Optimize prompts**: Concise prompts save input token costs
-✅ **Google Gemini Flash**: Often the cheapest option (check quality first!)
+✅ **`gpt-6-luna` and `claude-haiku-5-5`**: The cheapest options (check quality first!)
 
 ## Next Steps
 

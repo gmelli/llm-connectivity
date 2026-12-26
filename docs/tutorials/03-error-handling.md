@@ -21,19 +21,19 @@ All errors inherit from `LLMError` and map to specific failure types:
 
 ```
 LLMError (base)
-├── AuthenticationError      # Invalid API key
-├── RateLimitError          # Quota exceeded (retryable)
+├── AuthenticationError      # Wrong API key
+├── RateLimitError          # Quota exceeded (retried)
 ├── ContextWindowExceededError  # Input too long
-├── ValidationError         # Invalid parameters
-├── NetworkError           # Connection issues (retryable)
-├── ProviderError          # Provider-specific errors
+├── ValidationError         # Invalid parameters (retried)
+├── NetworkError           # Connection issues or timeout (retried)
+├── ProviderError          # Provider-specific errors (retried)
 ├── ModelNotFoundError     # Invalid model name
-└── InsufficientCreditsError  # No credits remaining
+└── InsufficientCreditsError  # Reserved, not raised yet
 ```
 
 ## Non-Retryable Errors
 
-These errors require code changes - automatic retry won't help:
+These errors are raised at once, because automatic retry won't help:
 
 ### 1. AuthenticationError
 
@@ -42,29 +42,23 @@ from llm_connectivity import LLMClient
 from llm_connectivity.errors import AuthenticationError
 
 try:
-    # Invalid API key
-    client = LLMClient(model="openai/gpt-4o-mini")  # Wrong/missing key
+    client = LLMClient(model="openai/gpt-6-luna")  # Wrong key in OPENAI_API_KEY
     response = client.chat(messages=[{"role": "user", "content": "test"}])
 except AuthenticationError as e:
     print(f"Fix your API key: {e}")
     # Action: Set correct API key in environment
 ```
 
-### 2. ValidationError / ContextWindowExceededError
+A **missing** key does not raise `AuthenticationError`:
+- OpenAI: `openai.OpenAIError` when you create the client
+- Google: `ValueError` when you create the client
+- Anthropic: `ProviderError` on the first request
 
-```python
-from llm_connectivity.errors import ValidationError, ContextWindowExceededError
+The first two are not `LLMError`s. Check that the key is set before you create the client.
 
-try:
-    client = LLMClient(model="openai/gpt-4o-mini")
-    response = client.chat(
-        messages=[{"role": "user", "content": "test"}],
-        max_tokens=200000  # Exceeds model limit!
-    )
-except (ValidationError, ContextWindowExceededError) as e:
-    print(f"Reduce token request: {e}")
-    # Action: Lower max_tokens or split input
-```
+### 2. ContextWindowExceededError
+
+The input, alone or together with `max_tokens`, does not fit the model. Shorten it, split it or lower `max_tokens`.
 
 ### 3. ModelNotFoundError
 
@@ -79,9 +73,11 @@ except ModelNotFoundError as e:
     # Action: Use valid model string
 ```
 
+Models that the provider has retired raise this error too. Replace them with a current model.
+
 ## Retryable Errors (Automatic Retry)
 
-These errors retry automatically with exponential backoff:
+`client.chat()` retries these errors automatically. `client.chat_stream()` does not retry.
 
 ### 1. RateLimitError (Automatic Retry: 2x Backoff)
 
@@ -89,7 +85,7 @@ These errors retry automatically with exponential backoff:
 from llm_connectivity import LLMClient
 
 # Rate limits handled automatically!
-client = LLMClient(model="openai/gpt-4o-mini")
+client = LLMClient(model="openai/gpt-6-luna")
 
 # If rate limited:
 # - Attempt 1: Initial request
@@ -111,8 +107,37 @@ response = client.chat(messages=[...])  # Succeeds or raises after 3 retries
 # - Attempt 2: Retry
 # - Wait 3s (2 * 1.5^1)
 # - Attempt 3: Retry
+# - Wait 4.5s (2 * 1.5^2)
+# - Attempt 4: Final retry
 response = client.chat(messages=[...])
 ```
+
+A timeout is a `NetworkError` too. The default timeout is 600 seconds for OpenAI and Anthropic. To wait less, use `LLMClient(model=..., timeout=120)`. The Google adapter ignores `timeout`.
+
+### 3. ValidationError (Automatic Retry: Linear Backoff)
+
+```python
+from llm_connectivity.errors import ValidationError
+
+try:
+    client = LLMClient(model="openai/gpt-6-luna")
+    response = client.chat(
+        messages=[{"role": "user", "content": "test"}],
+        max_tokens=10_000_000  # Exceeds model limit!
+    )
+except ValidationError as e:
+    # Raised after 3 retries (1s, 2s, 3s)
+    print(f"Fix the parameters: {e}")
+    # Action: Lower max_tokens
+```
+
+The retries send the same request, so they do not help here. You have to change the request.
+
+A `temperature` that the model does not accept also raises `ValidationError`. Many current OpenAI models accept only the default of 1.0.
+
+### 4. ProviderError (Automatic Retry: 1.5x Backoff)
+
+Any other provider error, such as an internal server error. The waits are 1s, 1.5s and 2.25s.
 
 ## Handling Errors Explicitly
 
@@ -130,10 +155,10 @@ from llm_connectivity.errors import (
 def safe_chat(prompt):
     """Chat with comprehensive error handling."""
     try:
-        client = LLMClient(model="openai/gpt-4o-mini")
+        client = LLMClient(model="openai/gpt-6-luna")
         return client.chat(
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=100
+            max_tokens=1000
         )
 
     except AuthenticationError:
@@ -154,6 +179,7 @@ def safe_chat(prompt):
         return None
 
     except Exception as e:
+        # For example a missing API key
         print(f"❌ Unexpected error: {e}")
         return None
 
@@ -169,7 +195,7 @@ if response:
 from llm_connectivity.errors import LLMError
 
 try:
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
     response = client.chat(messages=[...])
 except LLMError as e:
     # Catches ALL llm-connectivity errors
@@ -186,8 +212,8 @@ except LLMError as e:
 def chat_with_fallback(prompt):
     """Try expensive model, fall back to cheaper if rate limited."""
     models = [
-        "openai/gpt-4o",           # Try premium model first
-        "openai/gpt-4o-mini",      # Fall back to cheaper
+        "openai/gpt-6.2-sol",      # Try premium model first
+        "openai/gpt-6-luna",       # Fall back to cheaper
     ]
 
     for model in models:
@@ -204,15 +230,19 @@ def chat_with_fallback(prompt):
 ### Strategy 2: Fallback to Different Provider
 
 ```python
+import os
+
 def chat_with_provider_fallback(prompt):
     """Try primary provider, fall back to alternatives."""
     providers = [
-        "openai/gpt-4o-mini",
-        "google/models/gemini-2.5-flash",
-        "anthropic/claude-3-haiku-20240307",
+        ("OPENAI_API_KEY", "openai/gpt-6-luna"),
+        ("GOOGLE_AI_API_KEY", "google/models/gemini-3.5-flash-lite"),
+        ("ANTHROPIC_API_KEY", "anthropic/claude-haiku-5-5"),
     ]
 
-    for model in providers:
+    for key, model in providers:
+        if not os.getenv(key):
+            continue  # Without a key the client raises an error
         try:
             client = LLMClient(model=model)
             return client.chat(messages=[{"role": "user", "content": prompt}])
@@ -228,11 +258,11 @@ def chat_with_provider_fallback(prompt):
 ```python
 from llm_connectivity.errors import ContextWindowExceededError
 
-def chat_with_auto_truncate(prompt, max_tokens=500):
+def chat_with_auto_truncate(prompt, max_tokens=16000):
     """Retry with reduced tokens if context exceeded."""
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
 
-    while max_tokens >= 50:
+    while max_tokens >= 1000:  # Less leaves no room for thinking
         try:
             return client.chat(
                 messages=[{"role": "user", "content": prompt}],
@@ -249,8 +279,10 @@ def chat_with_auto_truncate(prompt, max_tokens=500):
 
 See [`docs/examples/error_handling.py`](../examples/error_handling.py) for demonstrations of all error types.
 
-Run it:
+Run it from a copy of the repository, because `pip install` does not include the examples:
 ```bash
+git clone https://github.com/gmelli/llm-connectivity.git
+cd llm-connectivity
 python docs/examples/error_handling.py
 ```
 
@@ -263,13 +295,14 @@ Retry behavior is built-in and differentiated by error type:
 | `RateLimitError` | 3 | 2x (aggressive) | 120s |
 | `NetworkError` | 3 | 1.5x (moderate) | 30s |
 | `ValidationError` | 3 | 1x (linear) | 10s |
+| `ProviderError` | 3 | 1.5x (moderate) | 30s |
 | Non-retryable | 0 | N/A | N/A |
 
 ## Key Takeaways
 
 ✅ **Unified hierarchy**: All errors inherit from `LLMError`
-✅ **Automatic retry**: Rate limits and network errors retry automatically
-✅ **Non-retryable**: Auth, validation, model errors need code fixes
+✅ **Automatic retry**: Rate limit, network, validation and provider errors retry up to 3 times
+✅ **Non-retryable**: Auth, context window and model errors are raised at once
 ✅ **Graceful degradation**: Implement fallback strategies for resilience
 
 ## Next Steps

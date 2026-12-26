@@ -30,7 +30,7 @@
 ```python
 from llm_connectivity import LLMClient
 
-client = LLMClient(model="openai/gpt-4o-mini")
+client = LLMClient(model="openai/gpt-6-luna")
 response = client.chat(messages=[{"role": "user", "content": "Hello!"}])
 
 print(response.content)  # "Hello! How can I help you today?"
@@ -46,13 +46,13 @@ print(response.content)  # "Hello! How can I help you today?"
 from llm_connectivity import LLMClient
 
 # Initialize with model string (format: provider/model-name)
-client = LLMClient(model="openai/gpt-4o-mini")
+client = LLMClient(model="openai/gpt-6-luna")
 ```
 
 **Model string format**: `{provider}/{model-name}`
-- OpenAI: `"openai/gpt-4o-mini"`
-- Google: `"google/models/gemini-2.5-flash"`
-- Anthropic: `"anthropic/claude-3-haiku-20240307"`
+- OpenAI: `"openai/gpt-6-luna"`
+- Google: `"google/models/gemini-3.5-flash-lite"`
+- Anthropic: `"anthropic/claude-haiku-5-5"`
 
 ### Step 2: Make a Chat Request
 
@@ -61,12 +61,14 @@ response = client.chat(
     messages=[
         {"role": "user", "content": "Explain Python in one sentence"}
     ],
-    max_tokens=50  # Limit response length
+    max_tokens=1000  # Limit thinking and answer together
 )
 ```
 
+**Do not set `max_tokens` too low.** Current models think before they answer, and thinking counts against the limit. With a limit of 50 the model can run out before it writes any text, and the reply comes back empty. Use 1000 or more. To get a short answer, ask for one in the prompt.
+
 **Message format**: List of dictionaries with `role` and `content`
-- `role`: "user", "assistant", or "system"
+- `role`: "user", "assistant", or "system" (put system messages first)
 - `content`: Your message text
 
 ### Step 3: Access the Response
@@ -78,11 +80,26 @@ print(response.content)
 
 # Check which model responded
 print(response.model)
-# Output: "gpt-4o-mini-2024-07-18"
+# Output: "gpt-6-luna"
 
 # Check provider
 print(response.provider)
 # Output: "openai"
+
+# Check why the reply ended
+print(response.finish_reason)
+# Output: "stop"
+```
+
+**Finish reason**: Each provider uses its own word when `max_tokens` cut the reply off:
+- OpenAI: `"length"`
+- Anthropic and Google: `"max_tokens"`
+
+If you see one of these, the text is incomplete or missing. Raise `max_tokens` and try again:
+
+```python
+if response.finish_reason in ("length", "max_tokens"):
+    print("The reply was cut off - raise max_tokens")
 ```
 
 ### Step 4: Monitor Usage and Costs
@@ -98,7 +115,7 @@ print(response.usage)
 
 # API cost (in USD)
 print(f"Cost: ${response.cost:.6f}")
-# Output: "Cost: $0.000045"
+# Output: "Cost: $0.000010"
 ```
 
 ## Complete Example
@@ -109,13 +126,12 @@ from llm_connectivity import LLMClient
 def ask_llm(question):
     """Ask a question and get detailed response info."""
     # Initialize client
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
 
     # Make request
     response = client.chat(
         messages=[{"role": "user", "content": question}],
-        max_tokens=100,
-        temperature=0.7  # Creativity level (0.0-2.0)
+        max_tokens=1000
     )
 
     # Display results
@@ -139,7 +155,7 @@ ask_llm("What is machine learning?")
 # Option 1: Environment variable (recommended)
 import os
 os.environ["OPENAI_API_KEY"] = "your-key"
-client = LLMClient(model="openai/gpt-4o-mini")
+client = LLMClient(model="openai/gpt-6-luna")
 
 # Option 2: Direct initialization (provider object)
 from llm_connectivity.providers.openai_adapter import OpenAIAdapter
@@ -155,10 +171,11 @@ response = client.chat(
     messages=[...],
 
     # Optional parameters:
-    max_tokens=100,        # Limit response length
-    temperature=0.7,       # Creativity (0.0=deterministic, 2.0=creative)
+    max_tokens=1000,       # Limit thinking and answer together
 )
 ```
+
+There is also a `temperature` parameter. Leave it out unless you know that the model accepts it. Claude ignores it with a `UserWarning`. Many current OpenAI models accept only the default of 1.0 and raise `ValidationError` for any other value.
 
 ## Common Response Fields
 
@@ -170,14 +187,17 @@ Every `ChatResponse` includes:
 | `model` | str | Model that generated response |
 | `provider` | str | Provider name ("openai", "google", "anthropic") |
 | `usage` | dict | Token counts (prompt, completion, total) |
-| `cost` | float | Estimated cost in USD |
+| `cost` | float or None | Estimated cost in USD. `None` if the package has no price for the model |
+| `finish_reason` | str | Why the reply ended (see Step 3) |
 
 ## Working Example
 
 See [`docs/examples/basic_chat.py`](../examples/basic_chat.py) for a complete, runnable example.
 
-Run it:
+Run it from a copy of the repository, because `pip install` does not include the examples:
 ```bash
+git clone https://github.com/gmelli/llm-connectivity.git
+cd llm-connectivity
 python docs/examples/basic_chat.py
 ```
 
@@ -186,7 +206,7 @@ python docs/examples/basic_chat.py
 ✅ **Simple initialization**: `LLMClient(model="provider/model-name")`
 ✅ **Unified API**: Same `.chat()` method for all providers
 ✅ **Rich responses**: Content, usage, cost, provider info
-✅ **Production-ready**: Built-in error handling and retry logic
+✅ **Error handling**: Built-in exception types and retry logic
 
 ## Next Steps
 

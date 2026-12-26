@@ -7,33 +7,36 @@ using the unified exception hierarchy.
 Setup:
     export OPENAI_API_KEY="your-key-here"
 
-Expected output:
+Expected output (error texts vary; lines with token estimates and retries are left out):
     ===== Testing Different Error Scenarios =====
 
     Test 1: Invalid API key
-    ❌ AuthenticationError: Invalid API key
+    ❌ AuthenticationError: OpenAI authentication failed: ...
+       (Not retried - fix your API key)
 
     Test 2: Excessive token request
-    ❌ ValidationError: Maximum context length exceeded
+    ❌ ValidationError: OpenAI validation error: ...
+       (Retries do not help - reduce max_tokens)
 
     Test 3: Invalid model name
-    ❌ ModelNotFoundError: Model not found
+    ❌ ModelNotFoundError: OpenAI model not found: ...
+       (Not retried - check model name)
 
-    Test 4: Retryable error with automatic retry
-    ⚠️  Attempt 1 failed (retrying with backoff...)
-    ✅ Success after retry!
+    Test 4: Normal request (auto-retry enabled)
+    ✅ Success: ok
+       (Rate limits and network errors retry automatically with exponential backoff)
 """
 
 from llm_connectivity import LLMClient
 from llm_connectivity.errors import (
     AuthenticationError,
+    ContextWindowExceededError,
+    ModelNotFoundError,
     RateLimitError,
     ValidationError,
-    ModelNotFoundError,
-    ContextWindowExceededError,
-    NetworkError,
 )
 from llm_connectivity.providers.openai_adapter import OpenAIAdapter
+
 
 def test_authentication_error():
     """Test authentication error handling."""
@@ -41,39 +44,35 @@ def test_authentication_error():
     try:
         adapter = OpenAIAdapter(api_key="sk-invalid-key")
         client = LLMClient(provider=adapter)
-        client.chat(
-            messages=[{"role": "user", "content": "test"}],
-            max_tokens=5
-        )
+        client.chat(messages=[{"role": "user", "content": "test"}], max_tokens=1000)
     except AuthenticationError as e:
         print(f"❌ AuthenticationError: {str(e)[:50]}...")
-        print("   (Non-retryable - fix your API key)\n")
+        print("   (Not retried - fix your API key)\n")
+
 
 def test_validation_error():
     """Test validation error handling."""
     print("Test 2: Excessive token request")
     try:
-        client = LLMClient(model="openai/gpt-4o-mini")
+        client = LLMClient(model="openai/gpt-6-luna")
         client.chat(
-            messages=[{"role": "user", "content": "test"}],
-            max_tokens=200000  # Way over limit
+            messages=[{"role": "user", "content": "test"}], max_tokens=10_000_000  # Way over limit
         )
     except (ValidationError, ContextWindowExceededError) as e:
-        print(f"❌ ValidationError: {str(e)[:50]}...")
-        print("   (Non-retryable - reduce token request)\n")
+        print(f"❌ {type(e).__name__}: {str(e)[:50]}...")
+        print("   (Retries do not help - reduce max_tokens)\n")
+
 
 def test_model_not_found():
     """Test model not found error handling."""
     print("Test 3: Invalid model name")
     try:
         client = LLMClient(model="openai/gpt-nonexistent-model")
-        client.chat(
-            messages=[{"role": "user", "content": "test"}],
-            max_tokens=5
-        )
+        client.chat(messages=[{"role": "user", "content": "test"}], max_tokens=1000)
     except ModelNotFoundError as e:
         print(f"❌ ModelNotFoundError: {str(e)[:50]}...")
-        print("   (Non-retryable - check model name)\n")
+        print("   (Not retried - check model name)\n")
+
 
 def test_rate_limit_handling():
     """
@@ -82,16 +81,13 @@ def test_rate_limit_handling():
     """
     print("Test 4: Normal request (auto-retry enabled)")
     try:
-        client = LLMClient(model="openai/gpt-4o-mini")
-        response = client.chat(
-            messages=[{"role": "user", "content": "Say 'ok'"}],
-            max_tokens=5
-        )
+        client = LLMClient(model="openai/gpt-6-luna")
+        response = client.chat(messages=[{"role": "user", "content": "Say 'ok'"}], max_tokens=1000)
         print(f"✅ Success: {response.content}")
         print("   (Rate limits and network errors retry automatically with exponential backoff)\n")
     except RateLimitError as e:
-        # If rate limit hit, it will retry automatically
-        print(f"⚠️  Rate limit hit (but will retry automatically): {e}\n")
+        print(f"⚠️  Rate limit still exceeded after 3 retries: {e}\n")
+
 
 def main():
     print("===== Testing Different Error Scenarios =====\n")
@@ -102,9 +98,10 @@ def main():
     test_rate_limit_handling()
 
     print("===== Error Handling Summary =====")
-    print("✅ AuthenticationError, ValidationError, ModelNotFoundError: Non-retryable")
-    print("✅ RateLimitError, NetworkError: Automatic retry with exponential backoff")
+    print("✅ AuthenticationError, ContextWindowExceededError, ModelNotFoundError: Not retried")
+    print("✅ RateLimitError, NetworkError, ValidationError, ProviderError: Up to 3 retries")
     print("✅ All provider errors mapped to unified exception hierarchy")
+
 
 if __name__ == "__main__":
     main()

@@ -19,22 +19,26 @@
 
 **Without streaming** (traditional):
 ```python
-client = LLMClient(model="openai/gpt-4o-mini")
-response = client.chat(messages=[...], max_tokens=500)
-print(response.content)  # Waits 5-10s, then prints all at once
+from llm_connectivity import LLMClient
+
+client = LLMClient(model="openai/gpt-6-luna")
+response = client.chat(messages=[...], max_tokens=1000)
+print(response.content)  # Waits for the whole reply, then prints all at once
 ```
 
 **With streaming** (real-time):
 ```python
-for chunk in client.chat_stream(messages=[...], max_tokens=500):
+for chunk in client.chat_stream(messages=[...], max_tokens=1000):
     print(chunk.content, end='', flush=True)  # Prints as tokens arrive!
 ```
 
 **Benefits**:
 - ✅ Better UX (user sees progress immediately)
-- ✅ Lower perceived latency (output starts in <1s)
+- ✅ Lower perceived latency (output starts before the reply is complete)
 - ✅ Early cancellation possible (stop if not relevant)
 - ✅ Progress indicators (show dots while generating)
+
+Current models think before they answer. No text arrives during that time, and thinking counts against `max_tokens`, so use a limit of 1000 or more.
 
 ## Basic Streaming
 
@@ -43,12 +47,12 @@ for chunk in client.chat_stream(messages=[...], max_tokens=500):
 ```python
 from llm_connectivity import LLMClient
 
-client = LLMClient(model="openai/gpt-4o-mini")
+client = LLMClient(model="openai/gpt-6-luna")
 
 # Stream tokens as they arrive
 for chunk in client.chat_stream(
     messages=[{"role": "user", "content": "Count to 5 with words"}],
-    max_tokens=50
+    max_tokens=1000
 ):
     if chunk.content:
         print(chunk.content, end='', flush=True)
@@ -80,9 +84,15 @@ for chunk in client.chat_stream(messages=[...]):
 # ...
 # ---
 # Content: '!'
-# Finish reason: 'stop'  # Final chunk
+# Finish reason: None
+# ...
+# ---
+# Content: ''
+# Finish reason: stop
 # ...
 ```
+
+**Finish reason in streams**: The final chunk says why the reply ended, and its content may be empty. `'length'` (OpenAI) or `'max_tokens'` (Anthropic, Google) means that the reply was cut off. Raise `max_tokens` and try again.
 
 ## Aggregating Chunks
 
@@ -91,14 +101,14 @@ for chunk in client.chat_stream(messages=[...]):
 ```python
 def stream_and_aggregate(prompt):
     """Stream tokens and build full response."""
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
 
     chunks = []
     full_response = []
 
     for chunk in client.chat_stream(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=100
+        max_tokens=1000
     ):
         chunks.append(chunk)
 
@@ -126,14 +136,14 @@ stream_and_aggregate("Explain Python in one sentence")
 ```python
 def stream_with_progress(prompt):
     """Stream with visual progress indicator."""
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
 
     print("Generating response", end='', flush=True)
 
     response_parts = []
     for chunk in client.chat_stream(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=100
+        max_tokens=1000
     ):
         if chunk.content:
             response_parts.append(chunk.content)
@@ -153,14 +163,14 @@ def stream_with_progress(prompt):
 ```python
 def stream_with_token_count(prompt):
     """Track approximate tokens as streaming."""
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
 
     token_count = 0
     response_parts = []
 
     for chunk in client.chat_stream(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=100
+        max_tokens=1000
     ):
         if chunk.content:
             response_parts.append(chunk.content)
@@ -177,6 +187,8 @@ stream_with_token_count("List 3 programming languages")
 
 ## Error Handling in Streams
 
+Streams do not retry automatically, because a retry would repeat text that you already received.
+
 ### Catch Errors Early
 
 ```python
@@ -184,14 +196,14 @@ from llm_connectivity.errors import RateLimitError, NetworkError
 
 def safe_stream(prompt):
     """Stream with error handling."""
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
 
     try:
         response_parts = []
 
         for chunk in client.chat_stream(
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=100
+            max_tokens=1000
         ):
             if chunk.content:
                 response_parts.append(chunk.content)
@@ -236,12 +248,12 @@ import time
 
 def compare_latency(prompt):
     """Compare perceived latency."""
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
 
     # Non-streaming (traditional)
     print("Non-streaming:")
     start = time.time()
-    response = client.chat(messages=[{"role": "user", "content": prompt}], max_tokens=100)
+    response = client.chat(messages=[{"role": "user", "content": prompt}], max_tokens=1000)
     end = time.time()
     print(f"  Time to first output: {end - start:.2f}s")
     print(f"  Response: {response.content}")
@@ -253,13 +265,13 @@ def compare_latency(prompt):
 
     for i, chunk in enumerate(client.chat_stream(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=100
+        max_tokens=1000
     )):
         if chunk.content and first_chunk_time is None:
             first_chunk_time = time.time() - start
             print(f"  Time to first output: {first_chunk_time:.2f}s")
 
-    # Streaming typically shows first output 3-5x faster!
+    # Streaming shows its first output before the reply is complete
 ```
 
 ## Advanced: Streaming with Callbacks
@@ -269,11 +281,11 @@ def compare_latency(prompt):
 ```python
 def stream_with_callback(prompt, on_token):
     """Stream with callback function for each token."""
-    client = LLMClient(model="openai/gpt-4o-mini")
+    client = LLMClient(model="openai/gpt-6-luna")
 
     for chunk in client.chat_stream(
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=100
+        max_tokens=1000
     ):
         if chunk.content:
             on_token(chunk.content)  # Custom processing
@@ -289,14 +301,16 @@ stream_with_callback("Say hello", on_token=log_token)
 
 See [`docs/examples/streaming.py`](../examples/streaming.py) for comprehensive streaming demonstrations.
 
-Run it:
+Run it from a copy of the repository, because `pip install` does not include the examples:
 ```bash
+git clone https://github.com/gmelli/llm-connectivity.git
+cd llm-connectivity
 python docs/examples/streaming.py
 ```
 
 ## Key Takeaways
 
-✅ **Better UX**: Streaming provides immediate feedback (first token in <1s)
+✅ **Better UX**: Streaming provides feedback while the reply is being written
 ✅ **Simple API**: `client.chat_stream()` returns iterator of `StreamChunk` objects
 ✅ **Aggregate easily**: Collect chunks into full response with `''.join()`
 ✅ **Progress tracking**: Show dots, token counts, or custom indicators
