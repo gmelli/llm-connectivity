@@ -95,8 +95,6 @@ def compare_costs():
     # Per token, gpt-6.2-sol costs 20x as much as gpt-6-luna.
 ```
 
-The Google cost can be too low in this comparison. The package estimates Google token counts from the length of the text and leaves out thinking.
-
 ## Strategy 2: Limit Token Usage
 
 ### Set Appropriate max_tokens

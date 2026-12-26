@@ -7,8 +7,9 @@ Purpose: Intelligent retry with error-type-specific backoff strategies
 Key Innovation (from instructor):
 - Different backoff strategies by error type
 - Rate limits get aggressive backoff (2x multiplier, up to 120s)
-- Validation errors get minimal backoff (for retry-with-context pattern)
 - Network errors get moderate backoff
+- A timeout is retried once, because the provider may have done and billed the work
+- Errors that the same request would raise again are not retried
 
 Design:
 1. RetryStrategy dataclass defines backoff parameters
@@ -17,6 +18,7 @@ Design:
 """
 
 import functools
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -24,11 +26,18 @@ from typing import Any, Callable, Optional
 from llm_connectivity.errors import (
     AuthenticationError,
     ContextWindowExceededError,
+    InsufficientCreditsError,
     ModelNotFoundError,
     NetworkError,
     RateLimitError,
+    RequestTimeoutError,
     ValidationError,
 )
+
+logger = logging.getLogger(__name__)
+
+# How often a timeout is retried at most, whatever max_retries allows
+MAX_TIMEOUT_RETRIES = 1
 
 
 @dataclass
@@ -56,12 +65,6 @@ RETRY_STRATEGIES = {
         max_delay=120.0,
         max_retries=3,
     ),
-    ValidationError: RetryStrategy(
-        multiplier=1.0,  # Minimal backoff (for retry-with-context)
-        min_delay=1.0,
-        max_delay=10.0,
-        max_retries=3,
-    ),
     NetworkError: RetryStrategy(
         multiplier=1.5, min_delay=2.0, max_delay=30.0, max_retries=3  # Moderate backoff
     ),
@@ -72,6 +75,8 @@ NON_RETRYABLE_ERRORS = (
     ContextWindowExceededError,  # Requires user intervention
     AuthenticationError,  # Wrong credentials won't fix themselves
     ModelNotFoundError,  # Model doesn't exist or no access
+    ValidationError,  # The same request fails again
+    InsufficientCreditsError,  # Requires user intervention
 )
 
 
@@ -123,9 +128,11 @@ def retry_with_backoff(func: Callable) -> Callable:
 
     Applies error-type-specific retry strategies:
     - Rate limits: Aggressive backoff (2x, up to 120s)
-    - Validation: Minimal backoff (1x, up to 10s)
     - Network: Moderate backoff (1.5x, up to 30s)
-    - Non-retryable: No retry (auth, context window)
+    - Timeouts: As network, but only one retry
+    - Non-retryable: No retry (auth, credits, model, validation, context window)
+
+    On a method, the max_retries attribute of its object sets the number of retries.
 
     Usage:
         @retry_with_backoff
@@ -141,50 +148,28 @@ def retry_with_backoff(func: Callable) -> Callable:
 
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        last_error = None
+        max_retries = getattr(args[0], "max_retries", None) if args else None
+        retries = 0
+        timeouts = 0
 
-        # Try once without retry
-        try:
-            return func(*args, **kwargs)
-        except Exception as e:
-            last_error = e
+        while True:
+            try:
+                return func(*args, **kwargs)
+            except Exception as e:
+                strategy = get_retry_strategy(e)
+                if strategy is None:
+                    raise  # Non-retryable error
 
-            # Check if retryable
-            strategy = get_retry_strategy(e)
-            if strategy is None:
-                # Non-retryable error
-                raise
+                limit = strategy.max_retries if max_retries is None else max_retries
+                timeouts += isinstance(e, RequestTimeoutError)
+                if retries >= limit or timeouts > MAX_TIMEOUT_RETRIES:
+                    raise
 
-            # Retry loop
-            for attempt in range(1, strategy.max_retries + 1):
-                # Calculate backoff
-                delay = calculate_backoff(attempt, strategy)
+                retries += 1
+                delay = calculate_backoff(retries, strategy)
+                logger.info("Retry %d/%d after %.1fs (%s)", retries, limit, delay, type(e).__name__)
 
-                # Log retry attempt (in production, use proper logging)
-                print(
-                    f"  Retry {attempt}/{strategy.max_retries} after {delay:.1f}s ({type(last_error).__name__})"
-                )
-
-                # Wait
-                time.sleep(delay)
-
-                # Retry
-                try:
-                    return func(*args, **kwargs)
-                except Exception as e:
-                    last_error = e
-
-                    # Check if error type changed (might not be retryable anymore)
-                    new_strategy = get_retry_strategy(e)
-                    if new_strategy is None:
-                        raise
-
-                    # Continue with new strategy if different
-                    if new_strategy != strategy:
-                        strategy = new_strategy
-
-            # All retries exhausted
-            raise last_error from None
+            time.sleep(delay)
 
     return wrapper
 

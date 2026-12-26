@@ -65,16 +65,6 @@ def mock_anthropic_chat_response():
     return response
 
 
-@pytest.fixture
-def mock_google_chat_response():
-    """Mock Google chat completion response."""
-    response = Mock()
-    response.text = "Test response from Google"
-    response.candidates = [Mock()]
-    response.candidates[0].finish_reason = "STOP"
-    return response
-
-
 # ==================== Test Data Fixtures ====================
 
 

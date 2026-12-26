@@ -27,9 +27,10 @@ from llm_connectivity.errors import (
     NetworkError,
     ProviderError,
     RateLimitError,
+    RequestTimeoutError,
     ValidationError,
 )
-from llm_connectivity.providers.openai_adapter import ChatResponse, EmbeddingResponse, StreamChunk
+from llm_connectivity.providers._responses import ChatResponse, EmbeddingResponse, StreamChunk
 
 __all__ = [
     "__version__",
@@ -43,6 +44,7 @@ __all__ = [
     "ContextWindowExceededError",
     "ValidationError",
     "NetworkError",
+    "RequestTimeoutError",
     "ProviderError",
     "ModelNotFoundError",
     "InsufficientCreditsError",

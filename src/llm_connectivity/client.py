@@ -26,19 +26,27 @@ Usage Examples:
     # Done! (validates L002 target)
 """
 
+import re
 from collections.abc import Iterator
 from typing import Any, Optional, Union
 
-from llm_connectivity.providers.anthropic_adapter import AnthropicAdapter
-from llm_connectivity.providers.google_adapter import GoogleAdapter
+from llm_connectivity.providers._responses import ChatResponse, EmbeddingResponse, StreamChunk
 
 # Import adapters
-from llm_connectivity.providers.openai_adapter import (
-    ChatResponse,
-    EmbeddingResponse,
-    OpenAIAdapter,
-    StreamChunk,
-)
+from llm_connectivity.providers.anthropic_adapter import AnthropicAdapter
+from llm_connectivity.providers.google_adapter import GoogleAdapter
+from llm_connectivity.providers.openai_adapter import OpenAIAdapter
+
+PROVIDER_NAMES = ("openai", "anthropic", "google")
+
+
+def _is_chat_model(model: str) -> bool:
+    """Return whether this is a chat model of OpenAI or Google, which cannot make embeddings.
+
+    Any other name, for example on your own server, may be an embedding model.
+    """
+    name = model.rsplit("/", 1)[-1]
+    return "embedding" not in name and bool(re.match(r"(ft:)?(gpt|chatgpt|o\d|gemini|gemma)", name))
 
 
 class LLMClient:
@@ -69,6 +77,7 @@ class LLMClient:
 
         Raises:
             ValueError: If neither model nor provider specified
+            AuthenticationError: If the API key of the provider is missing
 
         Examples:
             # Simple usage (model string)
@@ -82,10 +91,12 @@ class LLMClient:
             # Approach 2: Provider object (advanced)
             self.provider = provider
             self.model = None  # Model specified per-request
+            self._provider_name = getattr(provider, "provider_name", None)
         elif model:
             # Approach 1: Model string (simple)
             self.provider = self._create_provider_from_string(model, **kwargs)
             self.model = model
+            self._provider_name = model.split("/", 1)[0]
         else:
             raise ValueError("Must specify either 'model' or 'provider'")
 
@@ -128,11 +139,22 @@ class LLMClient:
             model: Model string or None
 
         Returns:
-            Model name (without provider prefix), or None to use the provider's default
+            Model name (without provider prefix), or None to use the provider's default.
+            Any other prefix belongs to the name, as in "meta-llama/Llama-3.3-70B".
+
+        Raises:
+            ValueError: If the prefix names another provider than the one of this client
         """
-        if model and "/" in model:
-            return model.split("/", 1)[1]
-        return model
+        prefix, _, name = (model or "").partition("/")
+        if not name or prefix not in PROVIDER_NAMES:
+            return model
+        if self._provider_name and prefix != self._provider_name:
+            raise ValueError(
+                f"Model '{model}' is for {prefix}, but this client sends requests to "
+                f"{self._provider_name}. Create another client with LLMClient(model='{model}'), "
+                f"or use '{self._provider_name}/{model}' if that is the full name on your server."
+            )
+        return name
 
     def chat(
         self,
@@ -159,6 +181,7 @@ class LLMClient:
 
         Raises:
             LLMError: On API errors (unified hierarchy)
+            ValueError: If model names another provider than the one of this client
 
         Example:
             response = client.chat(
@@ -200,6 +223,7 @@ class LLMClient:
 
         Raises:
             LLMError: On API errors
+            ValueError: If model names another provider than the one of this client
 
         Example:
             for chunk in client.chat_stream(messages=[...]):
@@ -225,7 +249,8 @@ class LLMClient:
 
         Args:
             texts: Single text string or list of text strings
-            model: Model name (optional, overrides client model)
+            model: Model name (optional, overrides client model). If the client was made
+                with a chat model, the default embedding model of the provider is used.
             **kwargs: Additional provider-specific parameters
 
         Returns:
@@ -234,6 +259,7 @@ class LLMClient:
         Raises:
             LLMError: On API errors (unified hierarchy)
             AttributeError: If provider doesn't support embeddings
+            ValueError: If model names another provider than the one of this client
 
         Example:
             # Single text
@@ -252,15 +278,9 @@ class LLMClient:
 
         # Extract model name (use provided model or client's model)
         # For embeddings, we extract just the model name without provider prefix
-        if model:
-            # Model explicitly provided in method call
-            model_name = self._extract_model_name(model)
-        elif self.model:
-            # Use client's model
-            model_name = self._extract_model_name(self.model)
-        else:
-            # No model specified, let provider use its default
-            model_name = None
+        model_name = self._extract_model_name(model or self.model)
+        if not model and model_name and _is_chat_model(model_name):
+            model_name = None  # Let provider use its default
 
         # Call provider's embed method
         # If model_name is still None, provider will use its own default
@@ -268,6 +288,24 @@ class LLMClient:
             return self.provider.embed(texts=texts, model=model_name, **kwargs)  # type: ignore[no-any-return]
         else:
             return self.provider.embed(texts=texts, **kwargs)  # type: ignore[no-any-return]
+
+    def close(self) -> None:
+        """Close the connections of the provider. The client cannot be used afterwards.
+
+        A "with" statement does the same:
+
+            with LLMClient(model="openai/gpt-6-luna") as client:
+                response = client.chat(messages=[...])
+        """
+        self.provider.close()
+
+    def __enter__(self) -> "LLMClient":
+        """Return the client itself."""
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        """Close the client."""
+        self.close()
 
     def __repr__(self) -> str:
         """Return string representation of LLMClient.

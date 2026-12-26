@@ -31,9 +31,9 @@ dependencies = [
     # raise a limit after the tests pass on it.
     "openai>=1.55.3,<4",
     "anthropic>=0.40.0,<3",
-    "google-generativeai>=0.5.4",
+    "google-genai>=1.39.0,<4",  # The first release whose client can be closed
     "httpx>=0.24.0",
-    "pydantic>=2.4.2",
+    "pydantic>=2.9.0",  # google-genai cannot make embeddings with 2.4.2
     "tiktoken>=0.5.0",
 ]
 
@@ -123,7 +123,6 @@ strict_concatenate = true
 [[tool.mypy.overrides]]
 module = [
     "anthropic.*",
-    "google.generativeai.*",
     "tiktoken.*",
 ]
 ignore_missing_imports = true

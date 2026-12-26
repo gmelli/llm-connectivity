@@ -12,10 +12,12 @@ import pytest
 from llm_connectivity.errors import (
     AuthenticationError,
     ContextWindowExceededError,
+    InsufficientCreditsError,
     ModelNotFoundError,
     NetworkError,
     ProviderError,
     RateLimitError,
+    RequestTimeoutError,
     ValidationError,
 )
 from llm_connectivity.retry import (
@@ -56,15 +58,10 @@ class TestGetRetryStrategy:
         assert strategy.max_delay == 120.0  # Long max delay
         assert strategy.max_retries == 3
 
-    def test_validation_error_strategy(self):
-        """Test ValidationError gets minimal backoff (1x)."""
-        error = ValidationError("Invalid param", provider="openai")
-        strategy = get_retry_strategy(error)
-
-        assert strategy is not None
-        assert strategy.multiplier == 1.0  # Linear (no exponential)
-        assert strategy.max_delay == 10.0  # Short max delay
-        assert strategy.max_retries == 3
+    @pytest.mark.parametrize("error_type", [ValidationError, InsufficientCreditsError])
+    def test_errors_that_a_retry_cannot_fix(self, error_type):
+        """Test ValidationError and InsufficientCreditsError are non-retryable."""
+        assert get_retry_strategy(error_type("No", provider="openai")) is None
 
     def test_network_error_strategy(self):
         """Test NetworkError gets moderate backoff (1.5x)."""
@@ -250,24 +247,39 @@ class TestRetryWithBackoffDecorator:
         assert mock_sleep.call_args[0][0] == 2.0
 
     @patch("time.sleep")
-    def test_differentiated_backoff_validation(self, mock_sleep):
-        """Test validation error uses minimal backoff (1x linear)."""
-        mock_func = Mock(
-            side_effect=[
-                ValidationError("Invalid param", provider="openai"),
-                ValidationError("Invalid param", provider="openai"),
-                "success",
-            ]
-        )
-        decorated = retry_with_backoff(mock_func)
+    def test_validation_error_is_not_retried(self, mock_sleep):
+        """Test that the same invalid request is not sent again."""
+        mock_func = Mock(side_effect=ValidationError("Invalid param", provider="openai"))
 
-        decorated()
+        with pytest.raises(ValidationError):
+            retry_with_backoff(mock_func)()
 
-        # ValidationError: multiplier=1.0 (linear), min_delay=1.0
-        # Retry 1: 1.0 * 1 = 1.0
-        # Retry 2: 1.0 * 2 = 2.0
-        assert mock_sleep.call_args_list[0][0][0] == 1.0
-        assert mock_sleep.call_args_list[1][0][0] == 2.0
+        assert mock_func.call_count == 1
+        assert mock_sleep.call_count == 0
+
+    @patch("time.sleep")
+    def test_timeouts_are_retried_once(self, mock_sleep):
+        """Test that a second timeout is raised, also when other errors came between."""
+        timeout = RequestTimeoutError("Too slow", provider="openai")
+        limited = RateLimitError("Rate limit", provider="openai")
+
+        for errors in ([timeout, timeout], [limited, timeout, limited, timeout]):
+            mock_func = Mock(side_effect=[*errors, "success"])
+            with pytest.raises(RequestTimeoutError):
+                retry_with_backoff(mock_func)()
+            assert mock_func.call_count == len(errors)
+
+    @patch("time.sleep")
+    def test_the_cause_of_the_last_error_is_kept(self, mock_sleep):
+        """Test that the error raised after all retries still names its cause."""
+        cause = OSError("cable")
+
+        def fail():
+            raise NetworkError("Connection failed", provider="openai") from cause
+
+        with pytest.raises(NetworkError) as caught:
+            retry_with_backoff(fail)()
+        assert caught.value.__cause__ is cause
 
     @patch("time.sleep")
     def test_error_type_changes_adapts_strategy(self, mock_sleep):

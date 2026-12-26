@@ -42,12 +42,26 @@ client = LLMClient(provider=adapter)
 - `google/models/*` - Google Gemini models
 - `anthropic/*` - Anthropic Claude models
 
-**Raises:** `ValueError` if neither `model` nor `provider` specified. For OpenAI and Google, a missing API key also raises an error here, see [AuthenticationError](#authenticationerror)
+**Raises:** `ValueError` if neither `model` nor `provider` specified. [`AuthenticationError`](#authenticationerror) if the API key is missing
 
-**`timeout`:** Seconds to wait for a reply. The default is 600 for OpenAI and Anthropic, because models that think can take minutes. After a timeout the request is sent again, up to 3 times, before `NetworkError` is raised. The Google adapter accepts `timeout` but ignores it.
+**Options of all adapters:** Pass these to `LLMClient` together with a model string, or to the adapter.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `api_key` | from the environment | See [Environment Variables](#environment-variables) |
+| `base_url` | the provider's API | Address of a proxy or of your own server |
+| `timeout` | `600.0` | Seconds to wait for a reply. Models that think can take minutes. After a timeout, `chat()` and `embed()` send the request once more unless retries are off, and the provider may bill both. Then `NetworkError` is raised. `chat_stream()` sends it once |
+| `max_retries` | `3` | How often a failed request is sent again. `0` turns retries off. See [Retry Strategies](#retry-strategies) |
 
 ```python
-client = LLMClient(model="openai/gpt-6-luna", timeout=120)
+client = LLMClient(model="openai/gpt-6-luna", timeout=120, max_retries=1)
+```
+
+**Closing:** `client.close()` closes the connections to the provider. A `with` statement does it for you:
+
+```python
+with LLMClient(model="openai/gpt-6-luna") as client:
+    response = client.chat(messages=[{"role": "user", "content": "Hello!"}])
 ```
 
 ---
@@ -68,9 +82,10 @@ response = client.chat(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `messages` | `list[dict]` | *required* | Chat messages in OpenAI format |
-| `model` | `str` (optional) | `None` | Override model (if using provider object). Without it, a provider object uses its adapter's default |
+| `model` | `str` (optional) | `None` | Override model (if using provider object). Without it, a provider object uses its adapter's default. See [Model String Format](#model-string-format) |
 | `max_tokens` | `int` (optional) | `None` | Maximum completion tokens, including the ones the model spends thinking. When not set, Claude gets 16000 and the other providers get no limit from this package |
 | `temperature` | `float` (optional) | `1.0` | Sampling temperature. Depends on the provider, see below |
+| `**kwargs` | `Any` | | Further parameters of the provider's own API, see below |
 
 **Default models** (provider object, no `model`): `gpt-6-luna` (OpenAI), `claude-opus-5-6` (Anthropic), `models/gemini-3.8-flash` (Google).
 
@@ -83,6 +98,21 @@ response = client.chat(
 | OpenAI | Passed on. Many current models accept only `1.0`; the call then raises `ValidationError` |
 | Anthropic | Ignored, with a `UserWarning`. Claude no longer accepts a temperature |
 | Google | Passed on (0.0-2.0) |
+
+`1.0` itself is the default of the current models, so it is not sent to them.
+
+**Further parameters:** OpenAI and Anthropic get them as they are. For Google they are the fields of `google.genai.types.GenerateContentConfig`. This is how you ask Google for JSON:
+
+```python
+client = LLMClient(model="google/models/gemini-3.8-flash")
+response = client.chat(
+    messages=[{"role": "user", "content": "Name a city in Italy"}],
+    response_mime_type="application/json",
+    response_schema={"type": "OBJECT", "properties": {"name": {"type": "STRING"}}},
+)
+```
+
+Python functions that you pass to Google as `tools` are described to the model but not called. Read the model's request from `response.raw_response.function_calls`.
 
 **Message Format:**
 ```python
@@ -97,7 +127,7 @@ Put system messages first. This works for all providers: Claude gets them in its
 
 **Returns:** `ChatResponse` - See [Response Objects](#response-objects)
 
-**Raises:** `LLMError` and subclasses - See [Exceptions](#exceptions)
+**Raises:** `LLMError` and subclasses - See [Exceptions](#exceptions). `ValueError` if `model` names another provider than the client's
 
 ---
 
@@ -137,9 +167,28 @@ response = embedder.embed("Hello world")  # or list of texts
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `texts` | `str` or `list[str]` | Text(s) to embed |
-| `model` | `str` (optional) | Override embedding model. Needed when the client was created with a chat model |
+| `model` | `str` (optional) | Override embedding model |
+| `**kwargs` | `Any` | Further parameters of the provider's own API, see below |
 
-**Default models** (provider object, no `model`): `text-embedding-3-small` (OpenAI), `models/gemini-embedding-001` (Google).
+**Default models** (no `model`, and the client was created with a provider object or a chat model of OpenAI or Google): `text-embedding-3-small` (OpenAI), `models/gemini-embedding-001` (Google).
+
+**Further parameters:** OpenAI gets them as they are. For Google they are the fields of `google.genai.types.EmbedContentConfig`:
+
+```python
+embedder = LLMClient(model="google/models/gemini-embedding-001")
+response = embedder.embed(
+    ["First text", "Second text"],
+    task_type="RETRIEVAL_DOCUMENT",
+    output_dimensionality=768,
+    http_options={"timeout": 30000},  # Milliseconds, for this call only
+)
+```
+
+Give a per-call `http_options` timeout of at least `10000`. The library tells Google the limit, and users report that Google refuses one below 10 seconds.
+
+`task_type` must be a full name, in upper or lower case. It is sent in uppercase.
+
+**Long lists:** For Google, a list of more than 100 texts is sent in several requests of up to 100 texts, one after the other. Each request is retried on its own. An empty list sends no request and returns no embeddings. For OpenAI, the list is sent as it is.
 
 **Returns:** `EmbeddingResponse` - See [Response Objects](#response-objects)
 
@@ -195,7 +244,7 @@ print(response.finish_reason)  # "stop"
 
 **Cost:** Calculated from a built-in price list. It is `None` for a model that is not listed, such as `gemini-2.5-flash`, so check for `None` before you format it or add it up. A dated version, such as `gpt-4o-mini-2024-07-18`, gets the price of the listed model.
 
-**Cost for Google:** Google token counts are estimated from the length of the text. They leave out thinking, so the real cost can be higher than `response.cost`.
+**Thinking:** The tokens that a model spends thinking are part of `completion_tokens`, and are billed as output.
 
 ---
 
@@ -236,6 +285,7 @@ class EmbeddingResponse:
     usage: dict[str, int]           # Token usage
     cost: Optional[float]           # Estimated cost in USD
     provider: str                   # Provider name
+    raw_response: Any               # Raw provider response
 ```
 
 **Example:**
@@ -245,6 +295,10 @@ response = embedder.embed("Hello world")
 print(len(response.embeddings))          # 1 (single text)
 print(len(response.embeddings[0]))       # 1536 (text-embedding-3-small), 3072 (gemini-embedding-001)
 ```
+
+**Usage for Google:** The token count is estimated from the length of the text, unless the `google-genai` library reports one. Its releases for Python 3.9 and 3.10 do not.
+
+**Raw response for Google:** After more than 100 texts, `raw_response` is a list with one reply per request.
 
 ---
 
@@ -256,14 +310,15 @@ All exceptions inherit from `LLMError` base class.
 
 ```
 LLMError (base)
-├── AuthenticationError         # Wrong API key
-├── RateLimitError             # Quota exceeded (retried)
+├── AuthenticationError         # Wrong or missing API key
+├── RateLimitError             # Too many requests (retried)
 ├── ContextWindowExceededError # Input too long
-├── ValidationError            # Invalid parameters (retried)
-├── NetworkError               # Connection issues or timeout (retried)
+├── ValidationError            # Invalid parameters
+├── NetworkError               # Connection issues (retried)
+│   └── RequestTimeoutError    # Timeout (retried once)
 ├── ProviderError              # Generic provider error (retried)
 ├── ModelNotFoundError         # Invalid model name
-└── InsufficientCreditsError   # Reserved, not raised yet
+└── InsufficientCreditsError   # Account without credits
 ```
 
 ### LLMError (Base Class)
@@ -318,15 +373,11 @@ except NetworkError as e:
 
 **Retry Behavior:** 3 retries, 1.5x exponential backoff (2s, 3s, 4.5s)
 
-#### ValidationError
-
-Invalid parameters, such as a `max_tokens` above the model's limit or a `temperature` that the model does not accept. The retries send the same request, so they do not help. Fix the parameters.
-
-**Retry Behavior:** 3 retries, linear backoff (1s, 2s, 3s)
+A timeout raises `RequestTimeoutError`, which is a `NetworkError`. It is retried once at most. HTTP status 408 and 504 count as timeouts too.
 
 #### ProviderError
 
-Any other provider error, such as an internal server error.
+Any other provider error, such as an internal server error or an overloaded model.
 
 **Retry Behavior:** 3 retries, 1.5x exponential backoff (1s, 1.5s, 2.25s)
 
@@ -336,13 +387,17 @@ These errors are raised at once:
 
 #### AuthenticationError
 
-Wrong API key - check environment variable. A missing key raises a different error:
+Wrong or missing API key - check environment variable. A missing key raises the error when you create the client, a wrong key on the first request.
 
-| Provider | Error when the key is missing |
-|----------|-------------------------------|
-| OpenAI | `openai.OpenAIError` when you create the client. Not an `LLMError` |
-| Google | `ValueError` when you create the client. Not an `LLMError` |
-| Anthropic | `ProviderError` on the first request |
+The error for a missing key is also a `ValueError`, so older code that catches one for Google still works.
+
+#### ValidationError
+
+Invalid parameters, such as a `max_tokens` above the model's limit or a `temperature` that the model does not accept. Google also raises it for a prompt that it blocks. Fix the request.
+
+#### InsufficientCreditsError
+
+The account has no credits or quota left, or has reached its spend cap. It is raised for OpenAI's code `insufficient_quota`, for Anthropic's `billing_error` and monthly spend cap (code `enforced_spend_limit_reached`), and for HTTP status 402. Google reports a used-up quota as a rate limit, so that raises `RateLimitError`.
 
 #### ContextWindowExceededError
 
@@ -373,11 +428,13 @@ Automatic retry with differentiated exponential backoff.
 
 ### Retry Configuration
 
+These are the defaults:
+
 | Error Type | Max Retries | Backoff Multiplier | Min Delay | Max Delay |
 |-----------|-------------|-------------------|-----------|-----------|
 | `RateLimitError` | 3 | 2.0 (aggressive) | 1s | 120s |
 | `NetworkError` | 3 | 1.5 (moderate) | 2s | 30s |
-| `ValidationError` | 3 | 1.0 (linear) | 1s | 10s |
+| `RequestTimeoutError` | 1 | 1.5 (moderate) | 2s | 30s |
 | `ProviderError` | 3 | 1.5 (moderate) | 1s | 30s |
 | Non-retryable | 0 | N/A | N/A | N/A |
 
@@ -389,23 +446,45 @@ delay = min_delay * (multiplier ** (attempt - 1))
 delay = min(delay, max_delay)  # Clamp to maximum
 ```
 
-With a multiplier of 1.0 the delay is `min_delay * attempt`.
-
 **Example (RateLimitError):**
 - Attempt 1: `1.0 * (2.0 ** 0)` = 1.0s delay
 - Attempt 2: `1.0 * (2.0 ** 1)` = 2.0s delay
 - Attempt 3: `1.0 * (2.0 ** 2)` = 4.0s delay
 - Total: 3 retries over 7 seconds
 
-### Disabling Retry
+### Changing or Disabling Retry
 
-Retry is built-in and cannot be disabled per-request. To implement custom retry logic, catch the exception and handle it yourself.
+Set `max_retries` when you create the client. With `0` every error is raised at once, so you can use your own retry logic:
+
+```python
+client = LLMClient(model="openai/gpt-6-luna", max_retries=0)
+```
+
+A higher number applies to all retried errors except timeouts, which are retried once at most.
+
+### Seeing Retries
+
+The package itself prints nothing. Retries are logged at level `INFO`, and estimated prompt tokens at level `DEBUG`:
+
+```python
+import logging
+
+logging.basicConfig()
+logging.getLogger("llm_connectivity").setLevel(logging.INFO)
+```
+
+The libraries of the providers can still write warnings of their own. Two are known for `google-genai`:
+
+- On Python 3.9 it can warn about "non-text parts" when you use `response_schema`. The reply is complete all the same.
+- On Python 3.9 and 3.10 it warns when both `GOOGLE_API_KEY` and `GEMINI_API_KEY` are set. This package uses neither of them.
 
 ---
 
 ## Model String Format
 
 All models use the pattern: `{provider}/{model-name}`
+
+In `chat()`, `chat_stream()` and `embed()` you can leave out the provider. Only `openai/`, `anthropic/` and `google/` are taken as a provider. Any other prefix is part of the name, such as `meta-llama/Llama-3.3-70B` on your own server. A model of another provider than the client's raises `ValueError`.
 
 ### OpenAI Models
 

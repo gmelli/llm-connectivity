@@ -6,62 +6,63 @@ Purpose: Provider-specific implementation with unified interface
 
 Key Differences:
 1. Method naming: generate_content() vs chat.completions.create()
-2. Message format: Single string vs structured messages
+2. Message format: This adapter sends a single string, not structured messages
 3. Response structure: Different from OpenAI/Anthropic
-4. Model naming: "models/gemini-2.5-pro" (with models/ prefix)
-5. No built-in token tracking (need to estimate)
+4. Model naming: "models/gemini-3.8-flash" (the models/ prefix is optional)
 
 Design Principles:
 - Map unified interface → Google's generate_content()
 - Convert structured messages → single prompt string
-- Estimate tokens (Google doesn't provide detailed tracking)
 - Map all exceptions to unified hierarchy
 """
 
+import logging
+import math
 import os
 from collections.abc import Iterator
-from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import Any, Optional, TypeVar, Union
 
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 
-from llm_connectivity.errors import map_google_exception
+from llm_connectivity.errors import (
+    LLMError,
+    MissingAPIKeyError,
+    ProviderError,
+    ValidationError,
+    map_google_exception,
+)
 from llm_connectivity.providers._pricing import find_price
+from llm_connectivity.providers._responses import ChatResponse, EmbeddingResponse, StreamChunk
 from llm_connectivity.retry import retry_with_backoff
 
+logger = logging.getLogger(__name__)
 
-@dataclass
-class ChatResponse:
-    """Unified chat response format (same as OpenAI/Anthropic adapters)."""
+# Google's own filters are turned off for these, as in earlier releases of this package
+SAFETY_SETTINGS = [
+    types.SafetySetting(category=category, threshold=types.HarmBlockThreshold.BLOCK_NONE)
+    for category in (
+        types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+        types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+    )
+]
 
-    content: str
-    model: str
-    usage: dict[str, int]  # {prompt_tokens, completion_tokens, total_tokens}
-    cost: Optional[float]
-    provider: str = "google"
-    raw_response: Optional[Any] = None
-    finish_reason: Optional[str] = None
+# The old library split longer lists of texts at this size. Google is reported to refuse them.
+MAX_TEXTS_PER_REQUEST = 100
 
-
-@dataclass
-class StreamChunk:
-    """Streaming response chunk (same as OpenAI/Anthropic adapters)."""
-
-    content: str
-    finish_reason: Optional[str] = None
-    raw_chunk: Optional[Any] = None
+Config = TypeVar("Config", types.GenerateContentConfig, types.EmbedContentConfig)
 
 
-@dataclass
-class EmbeddingResponse:
-    """Unified embedding response format (same as OpenAI/Anthropic adapters)."""
-
-    embeddings: list[list[float]]
-    model: str
-    usage: dict[str, int]  # {prompt_tokens, total_tokens}
-    cost: Optional[float]
-    provider: str = "google"
-    raw_response: Optional[Any] = None
+def _build_config(config_type: type[Config], options: dict[str, Any]) -> Config:
+    """Build request parameters. Raise ValidationError for a wrong name or value."""
+    try:
+        return config_type(**options)
+    except ValueError as e:
+        raise ValidationError(
+            f"Google AI parameters not valid: {e}", provider="google", provider_error=e
+        ) from e
 
 
 class GoogleAdapter:
@@ -79,6 +80,8 @@ class GoogleAdapter:
         for chunk in adapter.chat_stream(messages=[...], model="models/gemini-3.8-flash"):
             print(chunk.content, end="")
     """
+
+    provider_name = "google"
 
     # Chat pricing per 1M tokens (as of 2026-12-25)
     # Source: https://aistudio.google.com/docs/pricing
@@ -98,27 +101,60 @@ class GoogleAdapter:
         "embedding-001": 0.00001,  # Legacy model (free tier)
     }
 
-    def __init__(self, api_key: Optional[str] = None, timeout: float = 60.0):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        timeout: Optional[float] = 600.0,
+        base_url: Optional[str] = None,
+        max_retries: int = 3,
+    ):
         """Initialize Google AI adapter.
 
         Args:
             api_key: Google AI API key (defaults to GOOGLE_AI_API_KEY env var)
-            timeout: Request timeout in seconds
+            timeout: Request timeout in seconds. Models that think can take minutes.
+            base_url: Custom API base URL (for proxies)
+            max_retries: Maximum retry attempts, 0 for none. A timeout is retried once
+                at most.
 
-        Note: Google AI SDK doesn't support base_url or max_retries like OpenAI/Anthropic
+        Raises:
+            AuthenticationError: If there is no API key. It is also a ValueError.
+
+        Note: Retry logic is applied via @retry_with_backoff decorator on methods
         """
         api_key = api_key or os.getenv("GOOGLE_AI_API_KEY")
         if not api_key:
-            raise ValueError("GOOGLE_AI_API_KEY not set")
+            raise MissingAPIKeyError("GOOGLE_AI_API_KEY not set", provider="google")
 
-        genai.configure(api_key=api_key)
         self.timeout = timeout
+        self.max_retries = max_retries
+        self.client = genai.Client(
+            api_key=api_key,
+            vertexai=False,  # The environment could choose Vertex AI, which has other keys
+            http_options=types.HttpOptions(
+                base_url=base_url,
+                # The default is "v1" from release 3 of the library on, and "v1beta" before.
+                # Only "v1beta" has the "-latest" model names.
+                api_version="v1beta",
+                # In milliseconds. The library takes 0 for no timeout.
+                timeout=None if timeout is None else max(1, math.ceil(timeout * 1000)),
+                # The library also tells Google the limit, and users report that Google
+                # refuses one below 10 seconds. We still stop waiting after `timeout`.
+                headers=(
+                    {"X-Server-Timeout": "10"} if timeout is not None and timeout < 10 else None
+                ),
+                # No retry_options: we handle retries ourselves via decorator
+            ),
+        )
+
+    def close(self) -> None:
+        """Close the connections. The adapter cannot be used afterwards."""
+        self.client.close()
 
     def _messages_to_prompt(self, messages: list[dict[str, str]]) -> str:
         """Convert structured messages to single prompt string.
 
-        Google's generate_content() expects a single string prompt,
-        not structured messages like OpenAI/Anthropic.
+        This adapter sends the whole conversation to generate_content() as one text.
 
         Args:
             messages: Chat messages [{"role": "user", "content": "..."}]
@@ -156,17 +192,65 @@ class GoogleAdapter:
 
         Returns:
             Estimated token count
-
-        Note: Google doesn't provide built-in token counting like OpenAI/Anthropic
         """
         return len(text) // 4
 
-    def _finish_reason(self, response: Any) -> Optional[str]:
+    def _config(
+        self, max_tokens: Optional[int], temperature: float, options: dict[str, Any]
+    ) -> types.GenerateContentConfig:
+        """Build the request parameters.
+
+        Args:
+            max_tokens: Maximum completion tokens
+            temperature: Sampling temperature, sent only if it is not 1.0 (the default)
+            options: Fields of GenerateContentConfig, which replace the ones set here
+        """
+        config: dict[str, Any] = {
+            "safety_settings": SAFETY_SETTINGS,
+            # Else the library calls Python functions that are passed as tools
+            "automatic_function_calling": {"disable": True},
+        }
+        if max_tokens is not None:
+            config["max_output_tokens"] = max_tokens
+        if temperature != 1.0:
+            config["temperature"] = temperature
+        return _build_config(types.GenerateContentConfig, {**config, **options})
+
+    def _text(self, response: types.GenerateContentResponse) -> str:
+        """Return the text of the reply without the thinking.
+
+        response.text would do, but older releases of the library write a warning to
+        stderr when a part has a thought signature.
+        """
+        content = response.candidates[0].content if response.candidates else None
+        parts = (content.parts if content else None) or []
+        return "".join(part.text for part in parts if part.text and not part.thought)
+
+    def _finish_reason(self, response: types.GenerateContentResponse) -> Optional[str]:
         """Return why the reply ended (e.g. "stop", "max_tokens"), or None if it has not."""
-        if not response.candidates or not response.candidates[0].finish_reason:
+        reason = response.candidates[0].finish_reason if response.candidates else None
+        if not reason or reason == types.FinishReason.FINISH_REASON_UNSPECIFIED:
             return None
-        reason = response.candidates[0].finish_reason
-        return str(getattr(reason, "name", reason)).lower()
+        return str(reason.value).lower()
+
+    def _check_prompt(self, response: types.GenerateContentResponse) -> None:
+        """Raise ValidationError if there is no reply because Google blocked the prompt."""
+        feedback = response.prompt_feedback
+        if not response.candidates and feedback and feedback.block_reason:
+            raise ValidationError(
+                f"Google AI blocked the prompt: {feedback.block_reason.value}", provider="google"
+            )
+
+    def _usage(self, response: types.GenerateContentResponse) -> dict[str, int]:
+        """Return the token counts of the reply. Thinking counts, and is billed, as output."""
+        counts = response.usage_metadata or types.GenerateContentResponseUsageMetadata()
+        prompt = (counts.prompt_token_count or 0) + (counts.tool_use_prompt_token_count or 0)
+        completion = (counts.candidates_token_count or 0) + (counts.thoughts_token_count or 0)
+        return {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+        }
 
     def _calculate_cost(self, usage: dict[str, int], model: str) -> Optional[float]:
         """Calculate cost for request.
@@ -203,8 +287,9 @@ class GoogleAdapter:
             messages: Chat messages [{"role": "user", "content": "..."}]
             model: Model name (e.g., "models/gemini-3.8-flash")
             max_tokens: Maximum completion tokens (mapped to max_output_tokens)
-            temperature: Sampling temperature (0-2, Google supports 0-2 like OpenAI)
-            **kwargs: Additional parameters passed to Google AI API
+            temperature: Sampling temperature (0-2). Not sent when it is 1.0, the default.
+            **kwargs: Additional fields of google.genai.types.GenerateContentConfig, such
+                as response_mime_type and response_schema for JSON output
 
         Returns:
             ChatResponse with unified format
@@ -218,75 +303,43 @@ class GoogleAdapter:
         prompt = self._messages_to_prompt(messages)
 
         # Pre-request token estimation
-        estimated_tokens = self._estimate_tokens(prompt)
-        print(f"  Estimated prompt tokens: {estimated_tokens}")
+        logger.debug("Estimated prompt tokens: %d", self._estimate_tokens(prompt))
 
         try:
-            # Create model instance
-            gemini_model = genai.GenerativeModel(model)
-
-            # Prepare generation config
-            generation_config = {
-                "temperature": temperature,
-            }
-            if max_tokens is not None:
-                generation_config["max_output_tokens"] = max_tokens
-
-            # Configure safety settings (less restrictive for testing)
-            from google.generativeai.types import HarmBlockThreshold, HarmCategory
-
-            safety_settings = {
-                HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-                HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-                HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-                HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-            }
-
             # Call Google AI API
-            response = gemini_model.generate_content(
-                prompt,
-                generation_config=generation_config,  # type: ignore[arg-type]
-                safety_settings=safety_settings,
-                **kwargs,
+            response = self.client.models.generate_content(
+                model=model, contents=prompt, config=self._config(max_tokens, temperature, kwargs)
             )
+            self._check_prompt(response)
+            if not response.candidates:
+                raise ProviderError("Google AI returned an empty response", provider="google")
 
             # Extract response (handle blocked/empty responses)
-            try:
-                content = response.text
-            except (ValueError, AttributeError) as e:
-                # Response blocked by safety filters or no valid parts
-                # Check if response has candidates
-                if hasattr(response, "candidates") and response.candidates:
-                    # Response was blocked, return finish reason
-                    finish_reason = self._finish_reason(response)
-                    if finish_reason in ("stop", "max_tokens"):
-                        content = ""  # Nothing said, or cut off while still thinking
-                    else:
-                        content = f"[Response blocked by Google safety filters: finish_reason={finish_reason}]"
-                else:
-                    raise ValueError(f"Google AI returned empty response: {e}") from e
+            finish_reason = self._finish_reason(response)
+            content = self._text(response)
+            # Without text, "stop" means nothing said and "max_tokens" cut off while thinking
+            if not content and finish_reason not in ("stop", "max_tokens"):
+                content = (
+                    f"[Response blocked by Google safety filters: finish_reason={finish_reason}]"
+                )
 
-            # Estimate tokens (Google doesn't provide detailed tracking)
-            completion_tokens = self._estimate_tokens(content)
-            usage = {
-                "prompt_tokens": estimated_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": estimated_tokens + completion_tokens,
-            }
+            usage = self._usage(response)
 
             # Calculate cost
-            cost = self._calculate_cost(usage, model)
+            cost = self._calculate_cost(usage, model) if response.usage_metadata else None
 
             return ChatResponse(
                 content=content,
-                model=model,  # Google doesn't return model in response
+                model=model,
                 usage=usage,
                 cost=cost,
                 provider="google",
                 raw_response=response,
-                finish_reason=self._finish_reason(response),
+                finish_reason=finish_reason,
             )
 
+        except LLMError:
+            raise  # Raised above
         except Exception as e:
             # Map to unified exception hierarchy
             raise map_google_exception(e) from e
@@ -305,8 +358,8 @@ class GoogleAdapter:
             messages: Chat messages
             model: Model name
             max_tokens: Maximum completion tokens
-            temperature: Sampling temperature
-            **kwargs: Additional parameters
+            temperature: Sampling temperature (0-2). Not sent when it is 1.0, the default.
+            **kwargs: Additional fields of google.genai.types.GenerateContentConfig
 
         Yields:
             StreamChunk for each delta
@@ -320,56 +373,33 @@ class GoogleAdapter:
         prompt = self._messages_to_prompt(messages)
 
         # Pre-request token estimation
-        estimated_tokens = self._estimate_tokens(prompt)
-        print(f"  Estimated prompt tokens: {estimated_tokens}")
+        logger.debug("Estimated prompt tokens: %d", self._estimate_tokens(prompt))
 
         try:
-            # Create model instance
-            gemini_model = genai.GenerativeModel(model)
-
-            # Prepare generation config
-            generation_config = {
-                "temperature": temperature,
-            }
-            if max_tokens is not None:
-                generation_config["max_output_tokens"] = max_tokens
-
-            # Configure safety settings (less restrictive for testing)
-            from google.generativeai.types import HarmBlockThreshold, HarmCategory
-
-            safety_settings = {
-                HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-                HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-                HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-                HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-            }
-
             # Call Google AI streaming API
-            response = gemini_model.generate_content(
-                prompt,
-                generation_config=generation_config,  # type: ignore[arg-type]
-                safety_settings=safety_settings,
-                stream=True,
-                **kwargs,
+            stream = self.client.models.generate_content_stream(
+                model=model, contents=prompt, config=self._config(max_tokens, temperature, kwargs)
             )
 
             # Yield chunks as simple iterator
             finish_reason = None
-            for chunk in response:
+            for chunk in stream:
+                self._check_prompt(chunk)
                 finish_reason = self._finish_reason(chunk) or finish_reason
-                try:
-                    text = chunk.text
-                except ValueError:
-                    continue  # A chunk without text, such as the last one
-                if text:
+                text = self._text(chunk)
+                if text:  # The last chunk may have none
                     yield StreamChunk(content=text, finish_reason=None, raw_chunk=chunk)
 
             if finish_reason is None:
-                raise ValueError("Google AI ended the stream without a reason")
+                raise ProviderError(
+                    "Google AI ended the stream without a reason", provider="google"
+                )
 
             # Final chunk
             yield StreamChunk(content="", finish_reason=finish_reason, raw_chunk=None)
 
+        except LLMError:
+            raise  # Raised above
         except Exception as e:
             # Map to unified exception hierarchy
             raise map_google_exception(e) from e
@@ -392,6 +422,28 @@ class GoogleAdapter:
         return (usage["prompt_tokens"] / 1_000_000) * pricing
 
     @retry_with_backoff
+    def _embed_group(
+        self, texts: list[str], model: str, config: types.EmbedContentConfig
+    ) -> types.EmbedContentResponse:
+        """Send one embedding request.
+
+        Each request has its own retries. If a later one fails, the earlier ones are not
+        sent and billed again.
+        """
+        try:
+            # Call Google AI Embeddings API. Each text is a content of its own: for some
+            # models the library joins plain strings into one content with one embedding.
+            return self.client.models.embed_content(
+                model=model,
+                contents=[
+                    types.Content(role="user", parts=[types.Part(text=text)]) for text in texts
+                ],
+                config=config,
+            )
+        except Exception as e:
+            # Map to unified exception hierarchy
+            raise map_google_exception(e) from e
+
     def embed(
         self,
         texts: Union[str, list[str]],
@@ -401,12 +453,15 @@ class GoogleAdapter:
         """Generate embeddings for text(s).
 
         Args:
-            texts: Single text string or list of text strings
+            texts: Single text string or list of text strings. A list of more than 100
+                texts is sent in several requests, one after the other.
             model: Embedding model name (e.g., "models/gemini-embedding-001")
-            **kwargs: Additional parameters passed to Google AI API
+            **kwargs: Additional fields of google.genai.types.EmbedContentConfig, such as
+                task_type and output_dimensionality
 
         Returns:
-            EmbeddingResponse with unified format
+            EmbeddingResponse with unified format. Its raw_response is the reply of the
+            library, or a list of the replies if there was not exactly one request.
 
         Raises:
             LLMError: On API errors (mapped to unified hierarchy)
@@ -419,56 +474,43 @@ class GoogleAdapter:
             # Batch processing
             response = adapter.embed(["Text 1", "Text 2", "Text 3"])
             embeddings = response.embeddings  # List[List[float]]
-
-        Note: Google's embed_content() handles batches natively
         """
         # Normalize input to list
-        is_single = isinstance(texts, str)
-        input_texts = [texts] if is_single else texts
+        input_texts = [texts] if isinstance(texts, str) else list(texts)
 
-        # Estimate tokens (Google doesn't provide token tracking for embeddings)
-        estimated_tokens = sum(self._estimate_tokens(text) for text in input_texts)  # type: ignore[misc, arg-type]
-        print(f"  Estimated prompt tokens: {estimated_tokens}")
+        # Pre-request token estimation
+        estimates = [self._estimate_tokens(text) for text in input_texts]
+        logger.debug("Estimated prompt tokens: %d", sum(estimates))
 
-        try:
-            # Call Google AI Embeddings API
-            result = genai.embed_content(model=model, content=input_texts, **kwargs)
+        # Google documents the names in uppercase. The old library converted them.
+        if isinstance(kwargs.get("task_type"), str):
+            kwargs["task_type"] = kwargs["task_type"].upper()
+        config = _build_config(types.EmbedContentConfig, kwargs)
 
-            # Extract embeddings
-            # Google returns dict with 'embedding' key (not 'embeddings')
-            # Structure depends on input:
-            #   - Single text: {'embedding': [float, float, ...]}  (flat list)
-            #   - Batch texts: {'embedding': [[float, ...], [float, ...], ...]}  (list of lists)
-            embedding = result.get("embedding", [])
+        results = []
+        embeddings: list[list[float]] = []
+        tokens = 0
+        for start in range(0, len(input_texts), MAX_TEXTS_PER_REQUEST):
+            group = slice(start, start + MAX_TEXTS_PER_REQUEST)
+            result = self._embed_group(input_texts[group], model, config)
+            results.append(result)
+            embeddings += [embedding.values or [] for embedding in result.embeddings or []]
 
-            # Check if this is a batch (list of lists) or single (flat list)
-            if embedding and isinstance(embedding[0], list):
-                # Batch: already in correct format
-                embeddings = embedding
-            elif embedding:
-                # Single: wrap in list
-                embeddings = [embedding]  # type: ignore[list-item]
-            else:
-                embeddings = []
+            # Only newer releases of the library pass on the token count
+            counts = getattr(result, "usage_metadata", None)
+            counted = counts.prompt_token_count if counts else None
+            tokens += sum(estimates[group]) if counted is None else counted
 
-            # Estimate usage (Google doesn't provide actual token counts)
-            usage = {"prompt_tokens": estimated_tokens, "total_tokens": estimated_tokens}
+        usage = {"prompt_tokens": tokens, "total_tokens": tokens}
 
-            # Calculate cost
-            cost = self._calculate_embedding_cost(usage, model)
-
-            return EmbeddingResponse(
-                embeddings=embeddings,
-                model=model,
-                usage=usage,
-                cost=cost,
-                provider="google",
-                raw_response=result,
-            )
-
-        except Exception as e:
-            # Map to unified exception hierarchy
-            raise map_google_exception(e) from e
+        return EmbeddingResponse(
+            embeddings=embeddings,
+            model=model,
+            usage=usage,
+            cost=self._calculate_embedding_cost(usage, model),
+            provider="google",
+            raw_response=results[0] if len(results) == 1 else results,
+        )
 
     def __repr__(self) -> str:
         """Return string representation of GoogleAdapter.

@@ -21,14 +21,15 @@ All errors inherit from `LLMError` and map to specific failure types:
 
 ```
 LLMError (base)
-├── AuthenticationError      # Wrong API key
-├── RateLimitError          # Quota exceeded (retried)
+├── AuthenticationError      # Wrong or missing API key
+├── RateLimitError          # Too many requests (retried)
 ├── ContextWindowExceededError  # Input too long
-├── ValidationError         # Invalid parameters (retried)
-├── NetworkError           # Connection issues or timeout (retried)
+├── ValidationError         # Invalid parameters
+├── NetworkError           # Connection issues (retried)
+│   └── RequestTimeoutError  # Timeout (retried once)
 ├── ProviderError          # Provider-specific errors (retried)
 ├── ModelNotFoundError     # Invalid model name
-└── InsufficientCreditsError  # Reserved, not raised yet
+└── InsufficientCreditsError  # Account without credits
 ```
 
 ## Non-Retryable Errors
@@ -49,12 +50,7 @@ except AuthenticationError as e:
     # Action: Set correct API key in environment
 ```
 
-A **missing** key does not raise `AuthenticationError`:
-- OpenAI: `openai.OpenAIError` when you create the client
-- Google: `ValueError` when you create the client
-- Anthropic: `ProviderError` on the first request
-
-The first two are not `LLMError`s. Check that the key is set before you create the client.
+A **missing** key raises `AuthenticationError` too, already when you create the client.
 
 ### 2. ContextWindowExceededError
 
@@ -74,6 +70,28 @@ except ModelNotFoundError as e:
 ```
 
 Models that the provider has retired raise this error too. Replace them with a current model.
+
+### 4. ValidationError
+
+```python
+from llm_connectivity.errors import ValidationError
+
+try:
+    client = LLMClient(model="openai/gpt-6-luna")
+    response = client.chat(
+        messages=[{"role": "user", "content": "test"}],
+        max_tokens=10_000_000  # Exceeds model limit!
+    )
+except ValidationError as e:
+    print(f"Fix the parameters: {e}")
+    # Action: Lower max_tokens
+```
+
+A `temperature` that the model does not accept also raises `ValidationError`. Many current OpenAI models accept only the default of 1.0. For Google, a blocked prompt raises it too.
+
+### 5. InsufficientCreditsError
+
+Your account with the provider has no credits or quota left, or has reached its monthly spend cap. Add credits, raise the cap, or use another provider. A limit that you set yourself in the Claude Console raises `ValidationError` instead, because Anthropic reports it with status 400.
 
 ## Retryable Errors (Automatic Retry)
 
@@ -112,32 +130,11 @@ response = client.chat(messages=[...])  # Succeeds or raises after 3 retries
 response = client.chat(messages=[...])
 ```
 
-A timeout is a `NetworkError` too. The default timeout is 600 seconds for OpenAI and Anthropic. To wait less, use `LLMClient(model=..., timeout=120)`. The Google adapter ignores `timeout`.
+A timeout raises `RequestTimeoutError`, which is a `NetworkError` too. It is retried only once, because the provider may bill you for both requests. The default timeout is 600 seconds. To wait less, use `LLMClient(model=..., timeout=120)`.
 
-### 3. ValidationError (Automatic Retry: Linear Backoff)
+### 3. ProviderError (Automatic Retry: 1.5x Backoff)
 
-```python
-from llm_connectivity.errors import ValidationError
-
-try:
-    client = LLMClient(model="openai/gpt-6-luna")
-    response = client.chat(
-        messages=[{"role": "user", "content": "test"}],
-        max_tokens=10_000_000  # Exceeds model limit!
-    )
-except ValidationError as e:
-    # Raised after 3 retries (1s, 2s, 3s)
-    print(f"Fix the parameters: {e}")
-    # Action: Lower max_tokens
-```
-
-The retries send the same request, so they do not help here. You have to change the request.
-
-A `temperature` that the model does not accept also raises `ValidationError`. Many current OpenAI models accept only the default of 1.0.
-
-### 4. ProviderError (Automatic Retry: 1.5x Backoff)
-
-Any other provider error, such as an internal server error. The waits are 1s, 1.5s and 2.25s.
+Any other provider error, such as an internal server error or an overloaded model. The waits are 1s, 1.5s and 2.25s.
 
 ## Handling Errors Explicitly
 
@@ -179,7 +176,6 @@ def safe_chat(prompt):
         return None
 
     except Exception as e:
-        # For example a missing API key
         print(f"❌ Unexpected error: {e}")
         return None
 
@@ -242,7 +238,7 @@ def chat_with_provider_fallback(prompt):
 
     for key, model in providers:
         if not os.getenv(key):
-            continue  # Without a key the client raises an error
+            continue  # Without a key the client raises AuthenticationError
         try:
             client = LLMClient(model=model)
             return client.chat(messages=[{"role": "user", "content": prompt}])
@@ -288,21 +284,32 @@ python docs/examples/error_handling.py
 
 ## Retry Configuration
 
-Retry behavior is built-in and differentiated by error type:
+Retry behavior is built-in and differentiated by error type. These are the defaults:
 
 | Error Type | Retries | Backoff | Max Delay |
 |-----------|---------|---------|-----------|
 | `RateLimitError` | 3 | 2x (aggressive) | 120s |
 | `NetworkError` | 3 | 1.5x (moderate) | 30s |
-| `ValidationError` | 3 | 1x (linear) | 10s |
+| `RequestTimeoutError` | 1 | 1.5x (moderate) | 30s |
 | `ProviderError` | 3 | 1.5x (moderate) | 30s |
 | Non-retryable | 0 | N/A | N/A |
+
+To change the number, use `LLMClient(model=..., max_retries=1)`. With `max_retries=0` nothing is retried.
+
+Retries are written to the log, not to the screen. To see them:
+
+```python
+import logging
+
+logging.basicConfig()
+logging.getLogger("llm_connectivity").setLevel(logging.INFO)
+```
 
 ## Key Takeaways
 
 ✅ **Unified hierarchy**: All errors inherit from `LLMError`
-✅ **Automatic retry**: Rate limit, network, validation and provider errors retry up to 3 times
-✅ **Non-retryable**: Auth, context window and model errors are raised at once
+✅ **Automatic retry**: Rate limit, network and provider errors retry up to 3 times, timeouts once
+✅ **Non-retryable**: Auth, credits, context window, validation and model errors are raised at once
 ✅ **Graceful degradation**: Implement fallback strategies for resilience
 
 ## Next Steps

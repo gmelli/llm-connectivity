@@ -25,17 +25,24 @@ Design Principles:
 - Map all exceptions to unified hierarchy
 """
 
+import logging
 import os
 import warnings
 from collections.abc import Iterator
-from dataclasses import dataclass
 from typing import Any, Optional
 
-from anthropic import Anthropic
+from anthropic import Anthropic, AnthropicError
 
-from llm_connectivity.errors import map_anthropic_exception
+from llm_connectivity.errors import (
+    AuthenticationError,
+    MissingAPIKeyError,
+    map_anthropic_exception,
+)
 from llm_connectivity.providers._pricing import find_price
+from llm_connectivity.providers._responses import ChatResponse, StreamChunk
 from llm_connectivity.retry import retry_with_backoff
+
+logger = logging.getLogger(__name__)
 
 # Anthropic requires a limit. Current Claude models think before they answer, and
 # thinking counts against it, so a tight limit can leave no room for the answer.
@@ -74,28 +81,6 @@ def _warn_if_temperature(temperature: float) -> None:
         warnings.warn("Claude no longer accepts a temperature; ignoring it.", stacklevel=2)
 
 
-@dataclass
-class ChatResponse:
-    """Unified chat response format (same as OpenAI adapter)."""
-
-    content: str
-    model: str
-    usage: dict[str, int]  # {prompt_tokens, completion_tokens, total_tokens}
-    cost: Optional[float]
-    provider: str = "anthropic"
-    raw_response: Optional[Any] = None
-    finish_reason: Optional[str] = None  # "max_tokens" means the reply was cut off
-
-
-@dataclass
-class StreamChunk:
-    """Streaming response chunk (same as OpenAI adapter)."""
-
-    content: str
-    finish_reason: Optional[str] = None
-    raw_chunk: Optional[Any] = None
-
-
 class AnthropicAdapter:
     """Anthropic Chat API adapter with unified interface.
 
@@ -111,6 +96,8 @@ class AnthropicAdapter:
         for chunk in adapter.chat_stream(messages=[...], model="claude-opus-5-6"):
             print(chunk.content, end="")
     """
+
+    provider_name = "anthropic"
 
     # Pricing per 1M tokens (as of 2026-12-25)
     # Source: https://platform.claude.com/docs/en/about-claude/pricing
@@ -139,16 +126,38 @@ class AnthropicAdapter:
             api_key: Anthropic API key (defaults to ANTHROPIC_API_KEY env var)
             base_url: Custom API base URL (for proxies)
             timeout: Request timeout in seconds. Models that think can take minutes.
-            max_retries: Maximum retry attempts (handled by SDK)
+            max_retries: Maximum retry attempts, 0 for none. A timeout is retried once
+                at most.
+
+        Raises:
+            AuthenticationError: If there is no API key
 
         Note: Retry logic is applied via @retry_with_backoff decorator on methods
         """
-        self.client = Anthropic(
-            api_key=api_key or os.getenv("ANTHROPIC_API_KEY"),
-            base_url=base_url,
-            timeout=timeout,
-            max_retries=0,  # We handle retries ourselves via decorator
-        )
+        self.max_retries = max_retries
+        try:
+            self.client = Anthropic(
+                api_key=api_key or os.getenv("ANTHROPIC_API_KEY") or None,
+                base_url=base_url,
+                timeout=timeout,
+                max_retries=0,  # We handle retries ourselves via decorator
+            )
+        except AnthropicError as e:
+            raise AuthenticationError(
+                f"Anthropic login not usable: {e}", provider="anthropic", provider_error=e
+            ) from e
+        # Without a key, the SDK looks for a token, and newer releases also for a login
+        # on this machine ("credentials").
+        if not (
+            self.client.api_key
+            or self.client.auth_token
+            or getattr(self.client, "credentials", None)
+        ):
+            raise MissingAPIKeyError("ANTHROPIC_API_KEY not set", provider="anthropic")
+
+    def close(self) -> None:
+        """Close the connections. The adapter cannot be used afterwards."""
+        self.client.close()
 
     def _estimate_tokens(self, messages: list[dict[str, str]], model: str) -> int:
         """Estimate token count for messages (pre-request).
@@ -218,8 +227,7 @@ class AnthropicAdapter:
         _warn_if_temperature(temperature)
 
         # Pre-request token estimation
-        estimated_tokens = self._estimate_tokens(messages, model)
-        print(f"  Estimated prompt tokens: {estimated_tokens}")
+        logger.debug("Estimated prompt tokens: %d", self._estimate_tokens(messages, model))
 
         try:
             messages, kwargs = _split_system(messages, kwargs)
@@ -288,8 +296,7 @@ class AnthropicAdapter:
         _warn_if_temperature(temperature)
 
         # Pre-request token estimation
-        estimated_tokens = self._estimate_tokens(messages, model)
-        print(f"  Estimated prompt tokens: {estimated_tokens}")
+        logger.debug("Estimated prompt tokens: %d", self._estimate_tokens(messages, model))
 
         try:
             messages, kwargs = _split_system(messages, kwargs)

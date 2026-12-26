@@ -6,7 +6,7 @@ This example demonstrates how to use streaming for real-time responses.
 Setup:
     export OPENAI_API_KEY="your-key-here"
 
-Expected output (text and number of chunks vary; lines with token estimates are left out):
+Expected output (text and number of chunks vary):
     ===== Streaming Response =====
     Hello! How can I assist you today?
 

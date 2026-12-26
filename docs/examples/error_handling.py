@@ -7,7 +7,7 @@ using the unified exception hierarchy.
 Setup:
     export OPENAI_API_KEY="your-key-here"
 
-Expected output (error texts vary; lines with token estimates and retries are left out):
+Expected output (error texts vary):
     ===== Testing Different Error Scenarios =====
 
     Test 1: Invalid API key
@@ -16,7 +16,7 @@ Expected output (error texts vary; lines with token estimates and retries are le
 
     Test 2: Excessive token request
     ❌ ValidationError: OpenAI validation error: ...
-       (Retries do not help - reduce max_tokens)
+       (Not retried - reduce max_tokens)
 
     Test 3: Invalid model name
     ❌ ModelNotFoundError: OpenAI model not found: ...
@@ -60,7 +60,7 @@ def test_validation_error():
         )
     except (ValidationError, ContextWindowExceededError) as e:
         print(f"❌ {type(e).__name__}: {str(e)[:50]}...")
-        print("   (Retries do not help - reduce max_tokens)\n")
+        print("   (Not retried - reduce max_tokens)\n")
 
 
 def test_model_not_found():
@@ -98,8 +98,9 @@ def main():
     test_rate_limit_handling()
 
     print("===== Error Handling Summary =====")
-    print("✅ AuthenticationError, ContextWindowExceededError, ModelNotFoundError: Not retried")
-    print("✅ RateLimitError, NetworkError, ValidationError, ProviderError: Up to 3 retries")
+    print("✅ AuthenticationError, ValidationError, ModelNotFoundError: Not retried")
+    print("✅ ContextWindowExceededError, InsufficientCreditsError: Not retried")
+    print("✅ RateLimitError, NetworkError, ProviderError: Up to 3 retries, timeouts 1")
     print("✅ All provider errors mapped to unified exception hierarchy")
 
 

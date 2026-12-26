@@ -24,8 +24,8 @@ Switching between LLM providers should not require rewriting your application. M
 
 - **Unified Interface**: Single API for chat completions and streaming across all providers, and for embeddings from OpenAI and Google
 - **Provider Agnostic**: Switch between OpenAI, Anthropic, Google with **<1 line of code** (just change model string!)
-- **Intelligent Retry**: Differentiated exponential backoff strategies for rate limits, network issues, and validation errors
-- **Token Management**: Pre-call estimation and post-call actual token tracking with usage monitoring
+- **Intelligent Retry**: Differentiated exponential backoff strategies for rate limits, network issues, and server errors
+- **Token Management**: Actual token counts with every `chat()` reply, and an estimate in the log before each chat request
 - **Cost Tracking**: Built-in price list with automatic cost calculation. The cost is `None` for a model that is not listed
 - **Exception Handling**: Unified exception hierarchy mapping all provider errors to common types
 - **Type Safe**: Full type hints for excellent IDE support and compile-time error detection
@@ -49,9 +49,9 @@ These models are used when you pass a provider object and do not name a model:
 - **Anthropic**: `claude-opus-5-6` (Chat, Streaming)
 - **Google**: `gemini-3.8-flash` (Chat, Streaming), `gemini-embedding-001` (Embeddings)
 
-The OpenAI and Google defaults passed one live call per feature on 2026-12-25. Claude has not been tested with live calls yet, and neither have the examples. For OpenAI and Anthropic, chat and streaming are covered by tests that run the real SDKs against a local stand-in server. For Google, they are covered by tests with the SDK's own reply types and no network call. Embeddings are covered only by tests with a mocked SDK.
+The OpenAI and Google defaults passed one live call per feature on 2026-12-26. Google support uses `google-genai`. Claude has not been tested with live calls yet, and neither have the examples.
 
-Google support uses the `google-generativeai` package, which Google has not supported since 2025-11-30.
+Chat, streaming and embeddings are also covered by tests that run the real SDKs against a local stand-in server.
 
 ### Additional Support
 
@@ -86,6 +86,8 @@ print(response.finish_reason)  # "stop"
 ```
 
 If `finish_reason` is `"length"` (OpenAI) or `"max_tokens"` (Anthropic, Google), the reply was cut off and may be empty. Raise `max_tokens`.
+
+To close the connections when you are done, call `client.close()` or use `with LLMClient(...) as client:`.
 
 ### Provider Switching (<1 Line Change!)
 

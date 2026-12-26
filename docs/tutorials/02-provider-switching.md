@@ -33,9 +33,9 @@ response = client.chat.completions.create(
 )
 
 # Want to switch to Google? Rewrite everything! ❌
-from google.generativeai import GenerativeModel
-model = GenerativeModel("gemini-3.5-flash-lite")
-response = model.generate_content(...)  # Different API!
+from google import genai
+client = genai.Client(api_key="...")
+response = client.models.generate_content(model="gemini-3.5-flash-lite", contents="...")  # Different API!
 ```
 
 **Result**: Vendor lock-in, expensive migrations, duplicated code.

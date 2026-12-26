@@ -11,7 +11,7 @@ Expected output (costs vary):
     ===== Cost Comparison Across Models =====
     gpt-6.2-sol cost: $...
     gpt-6-luna cost: $...
-    gemini-3.5-flash-lite cost: $... (estimate, thinking not counted)
+    gemini-3.5-flash-lite cost: $...
 
     Savings: ...% by using gpt-6-luna instead of gpt-6.2-sol
 
@@ -44,14 +44,10 @@ def compare_model_costs():
     response_cheap = client_cheap.chat(messages=message, max_tokens=1000)
     print(f"gpt-6-luna cost: ${response_cheap.cost:.6f}")
 
-    # Google gemini-3.5-flash-lite. Google token counts are estimated from the text,
-    # so this cost leaves out thinking and is not used for the savings below.
+    # Google gemini-3.5-flash-lite
     client_google = LLMClient(model="google/models/gemini-3.5-flash-lite")
     response_google = client_google.chat(messages=message, max_tokens=1000)
-    print(
-        f"gemini-3.5-flash-lite cost: ${response_google.cost:.6f} "
-        f"(estimate, thinking not counted)"
-    )
+    print(f"gemini-3.5-flash-lite cost: ${response_google.cost:.6f}")
 
     # Calculate savings
     savings = ((response_premium.cost - response_cheap.cost) / response_premium.cost) * 100

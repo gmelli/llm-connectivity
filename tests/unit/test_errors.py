@@ -5,8 +5,14 @@ Tests unified exception hierarchy and provider exception mapping.
 Target: 95%+ coverage on errors.py
 """
 
-import httpx
+import json
 
+import httpx
+import pydantic
+import pytest
+from google.genai.errors import ClientError, ServerError
+
+import llm_connectivity
 from llm_connectivity.errors import (
     AuthenticationError,
     ContextWindowExceededError,
@@ -16,6 +22,7 @@ from llm_connectivity.errors import (
     NetworkError,
     ProviderError,
     RateLimitError,
+    RequestTimeoutError,
     ValidationError,
     map_anthropic_exception,
     map_google_exception,
@@ -289,6 +296,18 @@ class TestMapAnthropicException:
         assert isinstance(mapped, ValidationError)
         assert mapped.provider == "anthropic"
 
+    @pytest.mark.parametrize(
+        "body",
+        [{}, {"error": "text"}, {"error": {}}, {"error": {"details": "text"}}, "text"],
+    )
+    def test_unusual_replies(self, body):
+        """Test replies of a proxy, which have another form."""
+        from anthropic import RateLimitError as AnthropicRateLimitError
+
+        error = AnthropicRateLimitError("Slow down", response=create_mock_response(), body=body)
+
+        assert type(map_anthropic_exception(error)) is RateLimitError
+
     def test_map_unknown_error_to_provider_error(self):
         """Test mapping unknown Anthropic error."""
         original_error = RuntimeError("Unknown error")
@@ -299,78 +318,80 @@ class TestMapAnthropicException:
         assert "RuntimeError" in str(mapped)
 
 
+def google_error(code, message, reason=None):
+    """Create the error that google-genai raises for a reply with this status."""
+    details = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason}]
+    body = {"error": {"code": code, "message": message, "details": details if reason else []}}
+    return (ServerError if code >= 500 else ClientError)(code, body)
+
+
+def test_the_timeout_error_is_exported():
+    """A caller can import it from the package, like the other errors."""
+    assert llm_connectivity.RequestTimeoutError is RequestTimeoutError
+    assert "RequestTimeoutError" in llm_connectivity.__all__
+
+
+def unreadable_reply():
+    """Create the error for a reply whose fields have the wrong type."""
+    try:
+        pydantic.TypeAdapter(int).validate_python("bad")
+    except pydantic.ValidationError as e:
+        return e
+
+
 class TestMapGoogleException:
     """Test Google AI exception mapping."""
 
-    def test_map_authentication_error_with_401(self):
-        """Test mapping Google error with 401."""
-        original_error = ValueError("401 Unauthorized")
+    @pytest.mark.parametrize(
+        "error,expected",
+        [
+            (google_error(401, "Unauthorized"), AuthenticationError),
+            (google_error(403, "Permission denied"), AuthenticationError),
+            (google_error(400, "Not valid", "API_KEY_INVALID"), AuthenticationError),
+            (google_error(402, "Credits depleted"), InsufficientCreditsError),
+            (google_error(404, "Not found"), ModelNotFoundError),
+            (google_error(429, "Quota exceeded"), RateLimitError),
+            (google_error(400, "The input token count (9) exceeds"), ContextWindowExceededError),
+            (google_error(400, "Bad Request"), ValidationError),
+            (google_error(408, "Request timeout"), RequestTimeoutError),
+            (google_error(504, "Deadline exceeded"), RequestTimeoutError),
+            (google_error(500, "Internal error"), ProviderError),
+            (httpx.ConnectError("Connection refused"), NetworkError),
+            (httpx.ReadTimeout("The read operation timed out"), RequestTimeoutError),
+            (ConnectionError("Connection reset"), NetworkError),
+            (TimeoutError("Connection timeout"), RequestTimeoutError),
+            (ValueError("auto_truncate parameter is not supported"), ValidationError),
+            (json.JSONDecodeError("Expecting value", "", 0), ProviderError),
+            (unreadable_reply(), ProviderError),
+        ],
+    )
+    def test_map_error(self, error, expected):
+        """Test mapping by status code, reason and type."""
+        mapped = map_google_exception(error)
 
-        mapped = map_google_exception(original_error)
-
-        assert isinstance(mapped, AuthenticationError)
+        assert type(mapped) is expected
         assert mapped.provider == "google"
+        assert mapped.provider_error is error
 
-    def test_map_authentication_error_with_api_key(self):
-        """Test mapping Google error with API key mention."""
-        original_error = ValueError("Invalid API key provided")
+    @pytest.mark.parametrize(
+        "message",
+        ["The model is overloaded", "Error 404 in the model", "Invalid API key, quota, 429"],
+    )
+    def test_words_in_the_text_do_not_matter(self, message):
+        """Test that a server error stays a server error, whatever it says."""
+        assert type(map_google_exception(google_error(503, message))) is ProviderError
+        assert type(map_google_exception(RuntimeError(message))) is ProviderError
 
-        mapped = map_google_exception(original_error)
-
-        assert isinstance(mapped, AuthenticationError)
-
-    def test_map_rate_limit_error_with_429(self):
-        """Test mapping Google error with 429."""
-        original_error = ValueError("429 Too Many Requests")
-
-        mapped = map_google_exception(original_error)
-
-        assert isinstance(mapped, RateLimitError)
-        assert mapped.provider == "google"
-
-    def test_map_rate_limit_error_with_quota(self):
-        """Test mapping Google error with quota mention."""
-        original_error = ValueError("Quota exceeded")
-
-        mapped = map_google_exception(original_error)
-
-        assert isinstance(mapped, RateLimitError)
-
-    def test_map_model_not_found_error(self):
-        """Test mapping Google error with 404."""
-        original_error = ValueError("404 Not Found - model doesn't exist")
-
-        mapped = map_google_exception(original_error)
-
-        assert isinstance(mapped, ModelNotFoundError)
-        assert mapped.provider == "google"
-
-    def test_map_context_window_error(self):
-        """Test mapping Google error with context window."""
-        original_error = ValueError("Context length too long")
-
-        mapped = map_google_exception(original_error)
-
-        assert isinstance(mapped, ContextWindowExceededError)
-        assert mapped.provider == "google"
-
-    def test_map_validation_error_with_400(self):
-        """Test mapping Google error with 400."""
-        original_error = ValueError("400 Bad Request")
-
-        mapped = map_google_exception(original_error)
-
-        assert isinstance(mapped, ValidationError)
-        assert mapped.provider == "google"
-
-    def test_map_network_error_with_timeout(self):
-        """Test mapping Google error with timeout."""
-        original_error = TimeoutError("Connection timeout")
-
-        mapped = map_google_exception(original_error)
-
-        assert isinstance(mapped, NetworkError)
-        assert mapped.provider == "google"
+    @pytest.mark.parametrize(
+        "body", [{}, {"error": "text"}, {"error": {"details": "text"}}, "text"]
+    )
+    def test_unusual_replies(self, body):
+        """Test replies of a proxy, which have another form."""
+        try:
+            error = ClientError(400, body)
+        except AttributeError:
+            pytest.skip("This release of google-genai cannot read the reply itself")
+        assert type(map_google_exception(error)) is ValidationError
 
     def test_map_unknown_error_to_provider_error(self):
         """Test mapping unknown Google error."""

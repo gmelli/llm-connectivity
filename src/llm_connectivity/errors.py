@@ -69,6 +69,15 @@ class AuthenticationError(LLMError):
     pass
 
 
+class MissingAPIKeyError(AuthenticationError, ValueError):
+    """No API key was given or found in the environment.
+
+    Also a ValueError, because the Google adapter used to raise one.
+    """
+
+    pass
+
+
 class RateLimitError(LLMError):
     """API rate limit exceeded.
 
@@ -90,7 +99,7 @@ class ContextWindowExceededError(LLMError):
 class ValidationError(LLMError):
     """Request validation failed (invalid parameters, schema mismatch).
 
-    Retry Strategy: Minimal backoff (1x multiplier, max 10s) - for retry-with-context pattern
+    Retry Strategy: No retry (the same request fails again)
     """
 
     pass
@@ -100,6 +109,15 @@ class NetworkError(LLMError):
     """Network/connection errors (timeouts, connection refused).
 
     Retry Strategy: Moderate backoff (1.5x multiplier, max 30s)
+    """
+
+    pass
+
+
+class RequestTimeoutError(NetworkError):
+    """No reply within the timeout.
+
+    Retry Strategy: One retry, because the provider may have done and billed the work
     """
 
     pass
@@ -118,12 +136,20 @@ class ModelNotFoundError(LLMError):
 
 
 class InsufficientCreditsError(LLMError):
-    """Account has insufficient credits/quota."""
+    """Account has insufficient credits/quota, or has reached its spend cap.
+
+    Retry Strategy: No retry (requires user intervention, or the next month)
+    """
 
     pass
 
 
 # Exception mapping helpers
+def _status(error: Exception) -> Optional[int]:
+    """Return the HTTP status code of an OpenAI or Anthropic error, if it has one."""
+    return getattr(error, "status_code", None)
+
+
 def map_openai_exception(error: Exception) -> LLMError:
     """Map OpenAI SDK exceptions to unified hierarchy.
 
@@ -135,6 +161,7 @@ def map_openai_exception(error: Exception) -> LLMError:
     """
     from openai import (
         APIConnectionError,
+        APITimeoutError,
         BadRequestError,
         NotFoundError,
     )
@@ -154,9 +181,20 @@ def map_openai_exception(error: Exception) -> LLMError:
             f"OpenAI authentication failed: {error_msg}", provider="openai", provider_error=error
         )
 
+    # An empty account is reported as a rate limit, with a code of its own
+    if getattr(error, "code", None) == "insufficient_quota" or _status(error) == 402:
+        return InsufficientCreditsError(
+            f"OpenAI credits or quota used up: {error_msg}", provider="openai", provider_error=error
+        )
+
     if isinstance(error, OpenAIRateLimitError):
         return RateLimitError(
             f"OpenAI rate limit exceeded: {error_msg}", provider="openai", provider_error=error
+        )
+
+    if isinstance(error, APITimeoutError) or _status(error) in (408, 504):
+        return RequestTimeoutError(
+            f"OpenAI request timed out: {error_msg}", provider="openai", provider_error=error
         )
 
     if isinstance(error, APIConnectionError):
@@ -191,6 +229,16 @@ def map_openai_exception(error: Exception) -> LLMError:
     )
 
 
+def _anthropic_error_kind(error: Exception) -> tuple[Optional[str], Optional[str]]:
+    """Return the type and code Anthropic gives in the reply, also inside a stream."""
+    body = getattr(error, "body", None)
+    detail = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(detail, dict):
+        return None, None
+    more = detail.get("details")
+    return detail.get("type"), more.get("error_code") if isinstance(more, dict) else None
+
+
 def map_anthropic_exception(error: Exception) -> LLMError:
     """Map Anthropic SDK exceptions to unified hierarchy.
 
@@ -202,6 +250,9 @@ def map_anthropic_exception(error: Exception) -> LLMError:
     """
     from anthropic import (
         APIConnectionError as AnthropicConnectionError,
+    )
+    from anthropic import (
+        APITimeoutError as AnthropicTimeoutError,
     )
     from anthropic import (
         AuthenticationError as AnthropicAuthError,
@@ -218,6 +269,7 @@ def map_anthropic_exception(error: Exception) -> LLMError:
 
     error_type = type(error).__name__
     error_msg = str(error)
+    api_type, api_code = _anthropic_error_kind(error)
 
     # Map by exception type
     if isinstance(error, AnthropicAuthError):
@@ -227,11 +279,32 @@ def map_anthropic_exception(error: Exception) -> LLMError:
             provider_error=error,
         )
 
+    # The monthly spend cap is reported as a rate limit, with a code of its own
+    if (
+        _status(error) == 402
+        or api_type == "billing_error"
+        or api_code == "enforced_spend_limit_reached"
+    ):
+        return InsufficientCreditsError(
+            f"Anthropic billing problem or spend cap: {error_msg}",
+            provider="anthropic",
+            provider_error=error,
+        )
+
     if isinstance(error, AnthropicRateLimitError):
         return RateLimitError(
             f"Anthropic rate limit exceeded: {error_msg}",
             provider="anthropic",
             provider_error=error,
+        )
+
+    if (
+        isinstance(error, AnthropicTimeoutError)
+        or _status(error) in (408, 504)
+        or api_type == "timeout_error"
+    ):
+        return RequestTimeoutError(
+            f"Anthropic request timed out: {error_msg}", provider="anthropic", provider_error=error
         )
 
     if isinstance(error, AnthropicConnectionError):
@@ -262,60 +335,95 @@ def map_anthropic_exception(error: Exception) -> LLMError:
     )
 
 
+def _google_error_reasons(error: Exception) -> set[str]:
+    """Return the reasons Google gives in the reply, such as "API_KEY_INVALID"."""
+    body = getattr(error, "details", None)
+    detail = body.get("error", body) if isinstance(body, dict) else None
+    entries = detail.get("details") if isinstance(detail, dict) else None
+    if not isinstance(entries, list):
+        return set()
+    return {
+        str(entry["reason"]) for entry in entries if isinstance(entry, dict) and "reason" in entry
+    }
+
+
+def _http_client_errors(error: Exception) -> set[str]:
+    """Return the names of the httpx or httpx2 classes that an error belongs to.
+
+    google-genai passes on the errors of its HTTP client. Which of the two it uses
+    depends on its release and on what is installed.
+    """
+    return {
+        cls.__name__
+        for cls in type(error).__mro__
+        if cls.__module__.split(".")[0] in ("httpx", "httpx2")
+    }
+
+
 def map_google_exception(error: Exception) -> LLMError:
-    """Map Google AI SDK exceptions to unified hierarchy.
+    """Map google-genai exceptions to unified hierarchy.
 
     Args:
-        error: Google AI exception
+        error: Exception raised by google-genai or its HTTP client
 
     Returns:
         Unified LLMError subclass
-
-    Note: Google AI uses different exception types than OpenAI/Anthropic
     """
+    from google.genai.errors import APIError
+
     error_type = type(error).__name__
     error_msg = str(error)
+    code = error.code if isinstance(error, APIError) else None
 
-    # Google AI exceptions (different from OpenAI/Anthropic)
-    # Check for common patterns in error messages
-    if (
-        "401" in error_msg
-        or "authentication" in error_msg.lower()
-        or "api key" in error_msg.lower()
-    ):
+    # An invalid key gets status 400, like any other bad value, but has its own reason
+    if code in (401, 403) or "API_KEY_INVALID" in _google_error_reasons(error):
         return AuthenticationError(
             f"Google AI authentication failed: {error_msg}", provider="google", provider_error=error
         )
 
-    if "429" in error_msg or "rate limit" in error_msg.lower() or "quota" in error_msg.lower():
-        return RateLimitError(
-            f"Google AI rate limit exceeded: {error_msg}", provider="google", provider_error=error
+    if code == 402:
+        return InsufficientCreditsError(
+            f"Google AI credits used up: {error_msg}", provider="google", provider_error=error
         )
 
-    if "404" in error_msg or "not found" in error_msg.lower() or "model" in error_msg.lower():
+    if code == 404:
         return ModelNotFoundError(
             f"Google AI model not found: {error_msg}", provider="google", provider_error=error
         )
 
-    if (
-        "context" in error_msg.lower()
-        or "too long" in error_msg.lower()
-        or "maximum" in error_msg.lower()
-    ):
-        return ContextWindowExceededError(
-            f"Google AI context window exceeded: {error_msg}",
-            provider="google",
-            provider_error=error,
+    if code == 429:
+        return RateLimitError(
+            f"Google AI rate limit exceeded: {error_msg}", provider="google", provider_error=error
         )
 
-    if "400" in error_msg or "invalid" in error_msg.lower() or "bad request" in error_msg.lower():
+    if code == 400:
+        # Google has no code of its own for input that is too long
+        if "token count" in error_msg.lower():
+            return ContextWindowExceededError(
+                f"Google AI context window exceeded: {error_msg}",
+                provider="google",
+                provider_error=error,
+            )
         return ValidationError(
             f"Google AI validation error: {error_msg}", provider="google", provider_error=error
         )
 
-    if "timeout" in error_msg.lower() or "connection" in error_msg.lower():
+    http_errors = _http_client_errors(error)
+    if code in (408, 504) or "TimeoutException" in http_errors or isinstance(error, TimeoutError):
+        return RequestTimeoutError(
+            f"Google AI request timed out: {error_msg}", provider="google", provider_error=error
+        )
+
+    if "TransportError" in http_errors or isinstance(error, ConnectionError):
         return NetworkError(
             f"Google AI connection error: {error_msg}", provider="google", provider_error=error
+        )
+
+    # The library raises a plain ValueError for a parameter that it cannot send, before
+    # any request. Its subclasses, raised for a reply that cannot be read, may pass.
+    if type(error) is ValueError:
+        return ValidationError(
+            f"Google AI parameters not valid: {error_msg}", provider="google", provider_error=error
         )
 
     # Fallback for unmapped errors
